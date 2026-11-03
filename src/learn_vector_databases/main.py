@@ -10,10 +10,9 @@ Demonstrates:
 6. Multi-tenant collection isolation.
 """
 
-import math
 import random
 import time
-from typing import List, Tuple
+from typing import List
 
 from src.learn_vector_databases.roadmap import VectorDatabasesRoadmap
 from src.learn_vector_databases.vectordb import (
@@ -22,7 +21,6 @@ from src.learn_vector_databases.vectordb import (
     ExactKNNIndex,
     HNSWIndex,
     IVFIndex,
-    MultiTenantVectorStore,
     ScalarQuantizer,
     VectorItem,
     calculate_distance,
@@ -154,7 +152,7 @@ def run_quantization_demo() -> None:
     print("-" * 80)
 
     count = 10_000_000
-    dims = 1536  # Standard OpenAI text-embedding-3-large / Ada-002 dimension
+    dims = 1536  # e.g. text-embedding-3-small; many current models use 768 or 1024
 
     sq8_savings = ScalarQuantizer.calculate_ram_savings(count, dims)
     bq_savings = BinaryQuantizer.calculate_ram_savings(count, dims)
@@ -165,9 +163,11 @@ def run_quantization_demo() -> None:
     print(f"  3. 1-Bit Binary (BQ):  {bq_savings['bq_mb'] / 1024:7.2f} GB RAM ({bq_savings['compression_ratio']}x compression, {bq_savings['savings_percentage']}% savings)\n")
 
     # Quantization round-trip test on sample vector
-    raw_vec = [random.gauss(0.0, 1.0) for _ in range(8)]
-    sq = ScalarQuantizer()
-    sq.fit([raw_vec])
+    rng = random.Random(7)
+    sample = [[rng.gauss(0.0, 1.0) for _ in range(8)] for _ in range(1_000)]
+    raw_vec = sample[0]
+    sq = ScalarQuantizer(quantile=0.99)
+    sq.fit(sample)
     q_vec = sq.quantize(raw_vec)
     reconstructed = sq.dequantize(q_vec)
 
@@ -189,10 +189,12 @@ def run_filtered_search_demo() -> None:
         hnsw.add(it)
 
     query = items[0].vector
-    predicate = lambda p: p.get("category") == "ai_ml" and p.get("rating", 0) >= 4.0
+
+    def predicate(p):
+        return p.get("category") == "ai_ml" and p.get("rating", 0) >= 4.0
 
     filtered_results = hnsw.search(query, k=5, filter_predicate=predicate)
-    print(f"Searching nearest neighbors with predicate: category=='ai_ml' and rating >= 4.0")
+    print("Searching nearest neighbors with predicate: category=='ai_ml' and rating >= 4.0")
     print(f"Found {len(filtered_results)} matching vector items:")
     for rank, (item, dist) in enumerate(filtered_results, 1):
         print(f"  #{rank}: ID={item.id} | Cosine Dist={dist:.4f} | Category={item.payload['category']} | Rating={item.payload['rating']}")

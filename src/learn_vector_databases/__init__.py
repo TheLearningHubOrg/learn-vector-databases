@@ -17,6 +17,10 @@ from .vectordb import (
     ScalarQuantizer,
     BinaryQuantizer,
     MultiTenantVectorStore,
+    ProductQuantizer,
+    binary_search_with_rescore,
+    recall_at_k,
+    sparse_dot,
 )
 from .roadmap import VectorDatabasesRoadmap
 
@@ -31,5 +35,9 @@ __all__ = [
     "ScalarQuantizer",
     "BinaryQuantizer",
     "MultiTenantVectorStore",
+    "ProductQuantizer",
+    "binary_search_with_rescore",
+    "recall_at_k",
+    "sparse_dot",
     "VectorDatabasesRoadmap",
 ]

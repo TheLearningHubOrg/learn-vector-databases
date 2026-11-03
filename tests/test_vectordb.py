@@ -14,9 +14,8 @@ Tests:
 
 import math
 import unittest
-from typing import List
 
-from src.learn_vector_databases.roadmap import StageStatus, VectorDatabasesRoadmap
+from src.learn_vector_databases.roadmap import VectorDatabasesRoadmap
 from src.learn_vector_databases.vectordb import (
     BinaryQuantizer,
     DistanceMetric,

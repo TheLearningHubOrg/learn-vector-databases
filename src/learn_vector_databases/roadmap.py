@@ -5,7 +5,7 @@ Tracks curriculum progress across Vector Geometry, ANN Indexing, Quantization,
 Engine Architecture, Filtering, Distributed Sharding, and Staff Engineering.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 from typing import Dict, List, Optional
 

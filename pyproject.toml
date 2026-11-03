@@ -4,20 +4,32 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "learn-vector-databases"
-version = "0.1.0"
-description = "Vector Database Internals: HNSW Graphs, IVF Inverted Lists, Product/Scalar Quantization & Filtered ANN Search"
+version = "1.0.0"
+description = "Vector database internals and practice: distance metrics, IVF, HNSW, SQ/PQ/BQ quantization, filtered search, pgvector"
 readme = "README.md"
-authors = [{ name = "The Learning Hub Team" }]
+authors = [{ name = "Manthan Ankolekar" }]
 license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
-    "typing_extensions>=4.12.0",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8.0.0",
+    "pytest>=8.0",
+    "httpx>=0.27",
+    "ruff>=0.6",
 ]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-p no:cacheprovider"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 130
+extend-exclude = [".venv"]
