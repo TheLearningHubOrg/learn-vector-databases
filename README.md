@@ -33,7 +33,7 @@ flowchart LR
     S3 --> S4["Stage 4: Engines"]
     S4 --> S5["Stage 5: Filtering & Hybrid"]
     S5 --> S6["Stage 6: Distributed Ops"]
-    S6 --> M["Masterclasses M1-M2"]
+    S6 --> M["Masterclasses M1-M6"]
     M --> S7["Stage 7: Staff Interview Handbook"]
 ```
 
@@ -42,10 +42,10 @@ flowchart LR
 | **Stage 1** | **Vector Foundations, Metrics & First Queries** | Embeddings and dimensions, L2 / cosine / inner product / L1 / Hamming, `l2_normalize`, the curse of dimensionality, dense vs sparse vectors. Run pgvector's `<->`, `<=>`, `<#>`, `<+>` operators and the starter FastAPI service; reason about which metric an embedding model expects. |
 | **Stage 2** | **Approximate Nearest Neighbor Indexing** | Exact kNN as ground truth, `recall_at_k`, IVF (`nlist`, `nprobe`, `ivfflat.probes`), HNSW (`m`, `ef_construction`, `hnsw.ef_search`, layer assignment, the neighbour heuristic), deletes and tombstones, LSH and Annoy, DiskANN/Vamana, ScaNN. Pick and tune an index and prove its recall. |
 | **Stage 3** | **Quantization & Memory Compression** | RAM sizing for vectors and graphs, SQ8 with quantile clipping, `halfvec` FP16, PQ codebooks and ADC lookup tables, 1-bit `binary_quantize` with `<~>` Hamming, oversampling and rescoring. Cut memory 4-32x and measure what it costs in recall. |
-| **Stage 4** | **Database Landscape & Architecture** | Purpose-built engines vs extensions, Qdrant / Milvus / Weaviate / Pinecone / Chroma internals, pgvector, Redis, OpenSearch, in-memory vs mmap vs quantized-plus-disk storage. |
-| **Stage 5** | **Filtering, Multi-Tenancy & Hybrid Search** | Post-filter recall collapse, filter-aware HNSW, roaring bitmaps, tenant isolation patterns, sparse plus dense hybrid search, Reciprocal Rank Fusion. |
-| **Stage 6** | **Distributed Scaling & Production Operations** | Scatter-gather sharding, Raft metadata, WAL and segment compaction, SIMD, snapshots and alias swaps, Kafka ingestion, page-cache tuning. |
-| **Masterclasses** | **Benchmarking, Production Blueprint** | Recall@K vs QPS methodology; a multi-tenant Qdrant service with SQ8, payload indexes and tuned HNSW. |
+| **Stage 4** | **Database Landscape & Architecture** | Purpose-built engines vs extensions; Qdrant segments and `GET /collections` fields, Milvus growing/sealed segments and consistency levels, pgvector, Redis `FT.CREATE`, Elasticsearch `knn`; the same query in six APIs; capacity estimates with `estimate_memory`. Pick an engine from numbers. |
+| **Stage 5** | **Filtering, Multi-Tenancy & Hybrid Search** | Post-filter vs pre-filter vs in-graph filtering measured in the starter, cardinality-based planning, `hnsw.iterative_scan`, partial indexes, roaring bitmaps, Qdrant `is_tenant` and `payload_m`, Milvus partition keys, Weaviate tenant states, BM25, RRF / relative score / DBSF fusion, hybrid SQL with `tsvector`. |
+| **Stage 6** | **Distributed Scaling & Production Operations** | Consistent hashing and shard keys, scatter-gather, `R + W > N` quorums, WAL and segments with tombstones and compaction (runnable), bulk loads with `indexing_threshold: 0`, SIMD, page cache, snapshots, alias and view swaps, recall canaries, capacity planning. |
+| **Masterclasses** | **M1 Benchmarking, M2 Hybrid & Reranking, M3 Multi-Vector, M4 Matryoshka Funnels, M5 Model Migration, M6 Blueprint** | Recall/QPS Pareto sweeps; fusion plus cross-encoder rerank; ColBERT-style MaxSim with Qdrant multivectors; prefix shortlists with full-vector rescoring; dual-write, backfill, shadow-read and alias cut-over; a multi-tenant hybrid service, runnable in-process and as a Qdrant service class. |
 | **Stage 7** | **Staff Interview Handbook** | 53 interview Q&As across concepts, internals, architecture and scenarios, plus a one-page cheatsheet. |
 
 ### Which languages this guide uses, and why
@@ -69,6 +69,7 @@ timeline
       pgvector 0.6.0 : parallel HNSW builds
       pgvector 0.7.0 : halfvec, sparsevec, bit types, binary_quantize, L1 and Hamming operators
       Qdrant 1.10 : universal Query API with prefetch and RRF fusion, multivectors
+      Qdrant 1.11 : tenant-optimised keyword index (is_tenant), DBSF fusion
       Milvus 2.4 : sparse vectors, multi-vector hybrid search, GPU CAGRA index
       pgvector 0.8.0 : iterative index scans for filtered queries
       Milvus 2.5 : built-in BM25 full-text search
@@ -212,28 +213,81 @@ grep -rn "\.search(" --include="*.py" .
   - [4.4 Storage Engine Layouts: In-Memory vs MMAP Disk-Backed vs Quantized RAM plus SSD](#44-storage-engine-layouts-in-memory-vs-mmap-disk-backed-vs-quantized-ram-plus-ssd)
   - [4.5 Deep Dive into Pinecone Serverless Architecture](#45-deep-dive-into-pinecone-serverless-architecture)
   - [4.6 Exhaustive Head-to-Head Engine Comparison](#46-exhaustive-head-to-head-engine-comparison)
+  - [4.7 Inside a Qdrant Collection: Points, Segments and Payload](#47-inside-a-qdrant-collection-points-segments-and-payload)
+  - [4.8 Inside Milvus: Growing and Sealed Segments, Consistency Levels](#48-inside-milvus-growing-and-sealed-segments-consistency-levels)
+  - [4.9 The Same Query in Six APIs](#49-the-same-query-in-six-apis)
+  - [4.10 Consistency, Durability & Transactions Compared](#410-consistency-durability--transactions-compared)
+  - [4.11 Choosing an Engine with a Capacity Estimate](#411-choosing-an-engine-with-a-capacity-estimate)
+  - [4.12 Pitfalls](#412-pitfalls)
+  - [4.13 Best Practices](#413-best-practices)
+  - [4.14 Hands-on Exercise](#414-hands-on-exercise)
 - [5. Stage 5: Filtering, Multi-Tenancy & Hybrid Search](#5-stage-5-filtering-multi-tenancy--hybrid-search)
   - [5.1 The Filtering Dilemma: Post-Filtering vs Pre-Filtering Recall Collapse](#51-the-filtering-dilemma-post-filtering-vs-pre-filtering-recall-collapse)
   - [5.2 Single-Stage Payload-Filtered HNSW Graph Traversal](#52-single-stage-payload-filtered-hnsw-graph-traversal)
-  - [5.3 Multi-Tenancy Isolation Patterns: Namespaces vs Collections vs Partition Keys](#53-multi-tenancy-isolation-patterns-namespaces-vs-collections-vs-partition-keys)
-  - [5.4 Hybrid Search: Fusing Vector Proximity with Inverted Text Indexes](#54-hybrid-search-fusing-vector-proximity-with-inverted-text-indexes)
-  - [5.5 Dynamic Tenant Rebalancing & Mitigating "Noisy Neighbors"](#55-dynamic-tenant-rebalancing--mitigating-noisy-neighbors)
+  - [5.3 Measuring the Three Strategies in the Starter](#53-measuring-the-three-strategies-in-the-starter)
+  - [5.4 Query Planning by Cardinality](#54-query-planning-by-cardinality)
+  - [5.5 Filtering in pgvector: Iterative Scans, Partial Indexes and B-trees](#55-filtering-in-pgvector-iterative-scans-partial-indexes-and-b-trees)
   - [5.6 Filter Optimization with Roaring Bitmaps](#56-filter-optimization-with-roaring-bitmaps)
-  - [5.7 Enterprise Multi-Tenancy in Milvus & Weaviate](#57-enterprise-multi-tenancy-in-milvus--weaviate)
-  - [5.8 Custom Hybrid Ranker: Reciprocal Rank Fusion (RRF) & Cross-Encoder](#58-custom-hybrid-ranker-reciprocal-rank-fusion-rrf--cross-encoder)
+  - [5.7 Multi-Tenancy Isolation Patterns: Namespaces vs Collections vs Partition Keys](#57-multi-tenancy-isolation-patterns-namespaces-vs-collections-vs-partition-keys)
+  - [5.8 Enterprise Multi-Tenancy in Milvus & Weaviate](#58-enterprise-multi-tenancy-in-milvus--weaviate)
+  - [5.9 Dynamic Tenant Rebalancing & Mitigating "Noisy Neighbors"](#59-dynamic-tenant-rebalancing--mitigating-noisy-neighbors)
+  - [5.10 Hybrid Search: Fusing Vector Proximity with Inverted Text Indexes](#510-hybrid-search-fusing-vector-proximity-with-inverted-text-indexes)
+  - [5.11 Fusion Methods: RRF, Relative Score Fusion and DBSF](#511-fusion-methods-rrf-relative-score-fusion-and-dbsf)
+  - [5.12 Hybrid Search in SQL with pgvector and `tsvector`](#512-hybrid-search-in-sql-with-pgvector-and-tsvector)
+  - [5.13 Pitfalls](#513-pitfalls)
+  - [5.14 Best Practices](#514-best-practices)
+  - [5.15 Hands-on Exercise](#515-hands-on-exercise)
 - [6. Stage 6: Distributed Scaling & Production Operations](#6-stage-6-distributed-scaling--production-operations)
   - [6.1 Distributed Topologies: Coordinators, Shard Replicas & Raft Consensus](#61-distributed-topologies-coordinators-shard-replicas--raft-consensus)
-  - [6.2 High-Throughput Write Pipelines: WAL, Segment Immutability & Compaction](#62-high-throughput-write-pipelines-wal-segment-immutability--compaction)
-  - [6.3 Hardware Acceleration: SIMD, AVX-512, and ARM Neon Vectorization](#63-hardware-acceleration-simd-avx-512-and-arm-neon-vectorization)
-  - [6.4 Snapshot Backups, Recovery & Zero-Downtime Index Rebuilding](#64-snapshot-backups-recovery--zero-downtime-index-rebuilding)
-  - [6.5 High-Throughput Stream Ingestion with Apache Kafka](#65-high-throughput-stream-ingestion-with-apache-kafka)
-  - [6.6 Linux OS Page Cache Tuning for On-Disk Vector Storage](#66-linux-os-page-cache-tuning-for-on-disk-vector-storage)
+  - [6.2 Sharding: Hash Routing, Consistent Hashing and Shard Keys](#62-sharding-hash-routing-consistent-hashing-and-shard-keys)
+  - [6.3 Replication and Consistency: Quorums in Practice](#63-replication-and-consistency-quorums-in-practice)
+  - [6.4 High-Throughput Write Pipelines: WAL, Segment Immutability & Compaction](#64-high-throughput-write-pipelines-wal-segment-immutability--compaction)
+  - [6.5 The Write Path in Code](#65-the-write-path-in-code)
+  - [6.6 High-Throughput Ingestion: Batching, Bulk Loads and Kafka](#66-high-throughput-ingestion-batching-bulk-loads-and-kafka)
+  - [6.7 Hardware Acceleration: SIMD, AVX-512, and ARM Neon Vectorization](#67-hardware-acceleration-simd-avx-512-and-arm-neon-vectorization)
+  - [6.8 Linux OS Page Cache Tuning for On-Disk Vector Storage](#68-linux-os-page-cache-tuning-for-on-disk-vector-storage)
+  - [6.9 Snapshot Backups, Recovery & Zero-Downtime Index Rebuilding](#69-snapshot-backups-recovery--zero-downtime-index-rebuilding)
+  - [6.10 Observability: What to Measure and Alert On](#610-observability-what-to-measure-and-alert-on)
+  - [6.11 Capacity Planning and Cost](#611-capacity-planning-and-cost)
+  - [6.12 Pitfalls](#612-pitfalls)
+  - [6.13 Best Practices](#613-best-practices)
+  - [6.14 Hands-on Exercise](#614-hands-on-exercise)
 - [M1. Masterclass: Benchmarking Vector Search](#m1-masterclass-benchmarking-vector-search)
   - [M1.1 The ANN-Benchmarks Methodology: Recall@K vs QPS vs Build Cost](#m11-the-ann-benchmarks-methodology-recallk-vs-qps-vs-build-cost)
   - [M1.2 Worked Example: A Recall/Latency Sweep](#m12-worked-example-a-recalllatency-sweep)
-  - [M1.3 Production Checklist](#m13-production-checklist)
-- [M2. Masterclass: Production Blueprint, a Multi-Tenant Qdrant Service](#m2-masterclass-production-blueprint-a-multi-tenant-qdrant-service)
-  - [M2.1 The Service Class](#m21-the-service-class)
+  - [M1.3 Benchmark Tools and What Each Answers](#m13-benchmark-tools-and-what-each-answers)
+  - [M1.4 Production Checklist](#m14-production-checklist)
+- [M2. Masterclass: Hybrid Retrieval and Reranking Pipelines](#m2-masterclass-hybrid-retrieval-and-reranking-pipelines)
+  - [M2.1 How a Multi-Stage Retrieval Pipeline Works](#m21-how-a-multi-stage-retrieval-pipeline-works)
+  - [M2.2 Worked Example: Fusion in the Starter and in Qdrant](#m22-worked-example-fusion-in-the-starter-and-in-qdrant)
+  - [M2.3 Cross-Encoder Reranking](#m23-cross-encoder-reranking)
+  - [M2.4 Trade-offs: Which Pipeline to Run](#m24-trade-offs-which-pipeline-to-run)
+  - [M2.5 Production Checklist](#m25-production-checklist)
+- [M3. Masterclass: Multi-Vector Retrieval and Late Interaction](#m3-masterclass-multi-vector-retrieval-and-late-interaction)
+  - [M3.1 How MaxSim Scoring Works](#m31-how-maxsim-scoring-works)
+  - [M3.2 Worked Example: Candidate Generation Decides Recall](#m32-worked-example-candidate-generation-decides-recall)
+  - [M3.3 Multi-Vectors in Qdrant: Funnel with a Cheap First Stage](#m33-multi-vectors-in-qdrant-funnel-with-a-cheap-first-stage)
+  - [M3.4 Trade-offs: Single Vector, Multi-Vector, Cross-Encoder](#m34-trade-offs-single-vector-multi-vector-cross-encoder)
+  - [M3.5 Production Checklist](#m35-production-checklist)
+- [M4. Masterclass: Matryoshka Embeddings and Funnel Search](#m4-masterclass-matryoshka-embeddings-and-funnel-search)
+  - [M4.1 How Truncation and Funnel Search Work](#m41-how-truncation-and-funnel-search-work)
+  - [M4.2 Worked Example: Prefix Size vs Shortlist](#m42-worked-example-prefix-size-vs-shortlist)
+  - [M4.3 Funnels in Qdrant and pgvector](#m43-funnels-in-qdrant-and-pgvector)
+  - [M4.4 Trade-offs: Ways to Shrink the First Stage](#m44-trade-offs-ways-to-shrink-the-first-stage)
+  - [M4.5 Production Checklist](#m45-production-checklist)
+- [M5. Masterclass: Zero-Downtime Embedding Model Migration](#m5-masterclass-zero-downtime-embedding-model-migration)
+  - [M5.1 The Migration State Machine](#m51-the-migration-state-machine)
+  - [M5.2 Worked Example: The Pieces in Code](#m52-worked-example-the-pieces-in-code)
+  - [M5.3 Engine Commands for Each Step](#m53-engine-commands-for-each-step)
+  - [M5.4 Trade-offs: Migration Strategies](#m54-trade-offs-migration-strategies)
+  - [M5.5 Production Checklist](#m55-production-checklist)
+- [M6. Masterclass: Production Blueprint, a Multi-Tenant Hybrid Retrieval Service](#m6-masterclass-production-blueprint-a-multi-tenant-hybrid-retrieval-service)
+  - [M6.1 Architecture](#m61-architecture)
+  - [M6.2 The Runnable Blueprint in the Starter](#m62-the-runnable-blueprint-in-the-starter)
+  - [M6.3 The Qdrant Service Class](#m63-the-qdrant-service-class)
+  - [M6.4 Collection Definition for the Hybrid Version](#m64-collection-definition-for-the-hybrid-version)
+  - [M6.5 Trade-offs in the Blueprint](#m65-trade-offs-in-the-blueprint)
+  - [M6.6 Production Checklist](#m66-production-checklist)
 - [7. Stage 7: Staff Vector Database Engineer Interview Handbook & Cheatsheet](#7-stage-7-staff-vector-database-engineer-interview-handbook--cheatsheet)
   - [7.1 Core Concepts (Q1-Q10)](#71-core-concepts-q1-q10)
   - [7.2 Internals & Performance (Q11-Q30)](#72-internals--performance-q11-q30)
@@ -1628,29 +1682,29 @@ Solutions: [`src/learn_vector_databases/geometry.py`](src/learn_vector_databases
 
 ## 4. Stage 4: Database Landscape & Architecture
 
-This stage compares the engines that implement Stages 1-3: purpose-built vector databases and the vector features of general-purpose databases. It assumes you know HNSW and quantization. Afterwards you can explain how each engine stores data and pick one for a given scale, team and consistency requirement.
+This stage compares the engines that implement Stages 1-3: purpose-built vector databases and the vector features of general-purpose databases. It assumes you know HNSW and quantization. Afterwards you can explain how each engine stores and indexes data, write the same query against six of them, and choose one with a capacity estimate rather than a feature list.
 
 ### 4.1 Dedicated Specialized Vector DBs vs Vector-Extended Databases
 
-The enterprise database market is divided into two distinct philosophies:
+Engines fall into two families. Purpose-built vector databases are designed around the ANN index: storage, filtering, replication and APIs all serve vector queries. Vector-extended databases add a vector type and an ANN index to an engine that already has transactions, joins, full-text search or an in-memory data model.
 
 ```mermaid
-graph TD
+flowchart TD
     Market["Vector Search Landscape"]
-    
-    subgraph Dedicated["1. Purpose-Built Native Vector Databases"]
-        Qdrant["Qdrant (Rust, Memory-Efficient, On-Disk Vectors)"]
-        Pinecone["Pinecone (Managed Serverless, Proprietary Multi-Tenant)"]
-        Milvus["Milvus (Distributed C++, Cloud-Native Microservices)"]
-        Weaviate["Weaviate (Go, Schema-First, GraphQL & REST)"]
-        Chroma["Chroma (embedded or client-server, prototyping and edge)"]
+
+    subgraph Dedicated["1. Purpose-Built Vector Databases"]
+        Qdrant["Qdrant: Rust, payload-aware HNSW, on-disk vectors"]
+        Pinecone["Pinecone: managed serverless, closed source"]
+        Milvus["Milvus: distributed, compute and storage separated"]
+        Weaviate["Weaviate: Go, schema-first, built-in hybrid"]
+        Chroma["Chroma: embedded or client-server, prototyping and edge"]
     end
 
-    subgraph Extended["2. Vector-Extended Traditional Databases"]
-        PG["PostgreSQL + pgvector (ACID, Relational Joins, Mature SQL)"]
-        Redis["Redis Query Engine (in-memory, low latency)"]
-        ES["Elasticsearch / OpenSearch (Lucene HNSW + Full-Text Search)"]
-        ClickHouse["ClickHouse (Analytical OLAP + Vector Distance Functions)"]
+    subgraph Extended["2. Vector-Extended Databases"]
+        PG["PostgreSQL + pgvector: ACID, joins, SQL"]
+        Redis["Redis Query Engine: in-memory, low latency"]
+        ES["Elasticsearch / OpenSearch: Lucene HNSW + BM25"]
+        ClickHouse["ClickHouse: analytics + vector distance functions"]
     end
 
     Market --> Dedicated
@@ -1659,53 +1713,61 @@ graph TD
 
 #### Decision Matrix: When to Pick Which Category
 
-| Architectural Requirement | Optimal Architectural Choice | Rationale |
+| Requirement | Usual choice | Reason |
 | :--- | :--- | :--- |
-| **Existing PostgreSQL Stack & <1M Vectors** | **PostgreSQL (`pgvector`)** | Zero new infrastructure to operate; ACID transactions; direct relational joins between vectors and user tables. |
-| **Scale > 50M Vectors & High Write Throughput** | **Qdrant / Milvus** | Specialized SIMD vectorization; decoupled storage/compute; on-disk vector compression. |
-| **Zero-Ops Serverless Cloud Deployment** | **Pinecone Serverless** | Managed consumption-based pricing; auto-scaling; zero manual cluster maintenance. |
-| **Ultra-Low Latency Cache (<1ms SLA)** | **Redis (Query Engine vector fields)** | In-memory RAM storage; ideal for real-time fraud detection and recommendation session personalization. |
-| **Rich Full-Text Hybrid Search & Log Analysis** | **Elasticsearch / OpenSearch** | Combines mature BM25 Lucene inverted index with HNSW vector fields. |
+| Existing PostgreSQL stack, up to tens of millions of vectors | PostgreSQL + `pgvector` | No new system to run; ACID writes; vectors join directly to business tables. |
+| Hundreds of millions of vectors, heavy writes, filtered search | Qdrant or Milvus | Segment-based storage, quantization with on-disk originals, filter-aware traversal, horizontal sharding. |
+| No operations team, spiky or low traffic | Pinecone serverless (or a managed Qdrant / Milvus / Weaviate) | Capacity and index maintenance are the provider's job; cost follows usage. |
+| Sub-millisecond lookups next to a cache or session store | Redis Query Engine | Everything is in RAM in a process the team already runs. |
+| Full-text search is the main product, vectors are added | Elasticsearch / OpenSearch | Mature BM25, analyzers and aggregations, with HNSW fields in the same index. |
 
 ### 4.2 Architectural Breakdown: Qdrant, Pinecone, Milvus, Weaviate, ChromaDB
 
-#### 1. Qdrant (Rust, Production Enterprise Standard)
-- **Engine Architecture**: Written in pure Rust for thread-safe concurrency and zero garbage collection pauses.
-- **Payload-First Design**: Metadata (payloads) are stored alongside vectors with dedicated B-Tree, Geo, and Keyword indexes.
-- **On-Disk MMAP Storage**: Can store vectors on NVMe SSD using memory-mapped files (`mmap`), loading vectors into RAM on-demand while keeping only HNSW graph edges in memory. Reduces RAM costs by up to **80%**!
-- **Protocols**: Native high-speed gRPC and REST APIs.
+#### 1. Qdrant (Rust)
 
-#### 2. Pinecone (Proprietary Managed Serverless)
-- **Engine Architecture**: Cloud-native managed SaaS. Separates reads and writes through blob storage (AWS S3) and local SSD caching nodes.
-- **Serverless Tier**: Pay-per-query pricing model with automatic partitioning and index management.
-- **Limitation**: Closed source and available only as a managed service, so data residency, private networking and exit costs need checking against the current deployment options.
+- **Engine**: a single Rust binary. A collection is split into shards, each shard into segments; each segment owns its vectors, payload and HNSW graph (4.7).
+- **Payload-first filtering**: keyword, integer, float, bool, geo, datetime, text and UUID payload indexes. The planner uses them to choose between a filtered graph walk and an exact scan (Stage 5.4).
+- **On-disk storage**: vectors and the graph can each be memory-mapped. A common layout keeps quantized codes in RAM and full vectors on NVMe, which often cuts RAM by most of the vector footprint.
+- **Protocols**: REST on port 6333 and gRPC on 6334.
 
-#### 3. Milvus (Distributed Cloud-Native C++)
-- **Engine Architecture**: Microservices: a proxy, coordinators and worker nodes (query, data and index roles) with etcd for metadata, a log service for the write-ahead log (Pulsar or Kafka historically; Milvus 2.6 adds its own Woodpecker WAL and a streaming node), and MinIO/S3 for segment storage. The exact roles change between releases.
-- **Scale**: Designed for massive clusters handling **1 billion to 100 billion vectors**.
-- **Operational Complexity**: High deployment footprint; requires Kubernetes and deep cloud infrastructure maintenance.
+#### 2. Pinecone (managed serverless)
 
-#### 4. Weaviate (Go, GraphQL & Hybrid)
-- **Engine Architecture**: Written in Go. Schema-centric, with optional vectorizer modules that call OpenAI, Hugging Face, Cohere and other model providers at import and query time.
-- **Interface**: GraphQL and REST, plus gRPC used by the v4 clients. Vector, BM25 keyword and hybrid search are first-class query types.
+- **Engine**: a managed service that separates storage from compute. Index data lives in object storage; query workers cache the parts they need on local SSD (4.5).
+- **Model**: indexes contain namespaces; a namespace is the unit of isolation and is the usual way to model a tenant.
+- **Limitation**: closed source and available only as a service, so check data residency, private networking and export paths against the plan you buy.
 
-#### 5. Chroma (Local Prototyping & Edge)
-- **Engine Architecture**: Runs embedded in a Python or JavaScript process or as a server. Early versions used DuckDB; current releases have a Rust core, persist metadata in SQLite and keep HNSW index files alongside.
-- **Best Used For**: Local developer development, unit testing in CI, and embedded desktop applications.
+#### 3. Milvus (distributed)
+
+- **Engine**: a set of services: a proxy, coordinators and worker nodes (query, data and index roles), etcd for metadata, a log service for the write-ahead log (Pulsar or Kafka historically; Milvus 2.6 adds its own Woodpecker WAL and a streaming node), and MinIO or S3 for segment files. The exact roles change between releases (4.8).
+- **Scale**: built for billions of vectors across many nodes; Milvus Lite and the standalone image cover local development.
+- **Operations**: the distributed mode is a Kubernetes deployment with several stateful dependencies; budget for running it or use the managed offering.
+
+#### 4. Weaviate (Go)
+
+- **Engine**: schema-centric collections, each shard holding an HNSW (or flat, or dynamic) vector index plus an inverted index for properties and BM25.
+- **Vectorizer modules**: optional integrations call OpenAI, Cohere, Hugging Face and other providers at import and query time, so the database can embed text itself.
+- **Interface**: GraphQL and REST, plus gRPC used by the v4 clients. Vector, BM25 and hybrid queries are first-class.
+
+#### 5. Chroma (embedded and client-server)
+
+- **Engine**: runs inside a Python or JavaScript process or as a server. Early versions used DuckDB; current releases have a Rust core, keep metadata in SQLite and store HNSW index files alongside.
+- **Best used for**: local development, notebooks, tests in CI and desktop or edge applications.
 
 ### 4.3 Relational & Document Extensions: PostgreSQL `pgvector`, Redis, OpenSearch
 
 #### 1. PostgreSQL with `pgvector`
-`pgvector` turns standard PostgreSQL into a full-featured vector database:
-- **Indexing Options**:
-  - `hnsw`: multi-layer graph index (pgvector 0.5.0+, on any supported PostgreSQL version).
+
+`pgvector` adds vector types, distance operators and two index access methods to PostgreSQL:
+
+- **Indexes**:
+  - `hnsw`: multi-layer graph index (pgvector 0.5.0+).
   - `ivfflat`: faster builds and lower memory, but lists are trained once, so recall drifts on changing tables.
-- **Distance Operators**:
+- **Distance operators**:
   - `<->`: Euclidean distance ($L_2$).
-  - `<#>`: Negative dot product (Inner Product).
-  - `<=>`: Cosine distance.
+  - `<#>`: negative inner product.
+  - `<=>`: cosine distance.
   - `<+>`: L1 distance; `<~>` Hamming and `<%>` Jaccard on `bit` (0.7.0+).
-- **Superpower**: Perform complex SQL relational joins and security filters directly in the same query:
+- **Joins and filters in one statement**, which no dedicated vector database can match:
 
 ```sql
 SELECT p.title, p.price, 1 - (v.embedding <=> $1) AS similarity
@@ -1719,35 +1781,64 @@ LIMIT 10;
 ```
 
 #### 2. Redis (Query Engine vector fields)
-- Vectors stored inside Redis hashes or JSON documents.
-- HNSW and FLAT indexes defined with `FT.CREATE` (the Query Engine, formerly RediSearch); Redis 8 also adds a native vector set data type.
-- Sub-millisecond latency for real-time recommendation feeds.
+
+Vectors live in hashes or JSON documents and are indexed with `FT.CREATE` (the Query Engine, formerly RediSearch). Redis 8 also adds a separate vector set data type (`VADD`, `VSIM`).
+
+```bash
+# HNSW index over hashes whose keys start with doc:
+redis-cli FT.CREATE docs_idx ON HASH PREFIX 1 doc: SCHEMA \
+  tenant TAG \
+  embedding VECTOR HNSW 6 TYPE FLOAT32 DIM 768 DISTANCE_METRIC COSINE
+
+# KNN with a tag pre-filter. $vec is the raw little-endian float32 bytes of the query.
+redis-cli FT.SEARCH docs_idx "(@tenant:{acme})=>[KNN 5 @embedding \$vec AS score]" \
+  PARAMS 2 vec "<768 float32 bytes>" SORTBY score DIALECT 2
+```
+
+#### 3. Elasticsearch and OpenSearch
+
+Both index vectors with Lucene HNSW graphs per segment. Elasticsearch's `dense_vector` field quantizes by default in recent versions (int8, and BBQ binary quantization for high dimensions); OpenSearch's k-NN plugin offers Lucene and Faiss engines.
+
+```bash
+# Elasticsearch: approximate kNN with a filter applied during the graph search
+curl -s -X POST "localhost:9200/docs/_search" -H 'Content-Type: application/json' -d '{
+  "knn": {
+    "field": "embedding",
+    "query_vector": [0.12, -0.03, 0.88],
+    "k": 5,
+    "num_candidates": 50,
+    "filter": { "term": { "tenant": "acme" } }
+  },
+  "_source": ["title"]
+}'
+```
+
+`num_candidates` plays the role of `ef_search` per shard: raising it improves recall and costs latency.
 
 ### 4.4 Storage Engine Layouts: In-Memory vs MMAP Disk-Backed vs Quantized RAM plus SSD
 
-How vector databases store vectors dictates cost and latency:
+Where the vectors and the graph live sets both the cost and the latency floor:
 
 ```mermaid
-graph TD
-    StorageModel["Vector Storage Topologies"]
-    
-    subgraph PureRAM["1. Pure In-Memory (Redis, Milvus Default)"]
-        M1["Vectors & HNSW Graph in RAM"]
-        M2["Ultra-Low Latency (<2ms)"]
-        M3["Extreme Infrastructure Cost ($$$$)"]
+flowchart TD
+    StorageModel["Vector Storage Layouts"]
+
+    subgraph PureRAM["1. All in RAM: Redis, default Milvus, small Qdrant"]
+        M1["Vectors and graph in RAM"]
+        M2["Lowest latency, highest cost per vector"]
     end
 
-    subgraph MMAP["2. Memory-Mapped Files (Qdrant, Annoy)"]
-        O1["HNSW Graph Edges in RAM"]
-        O2["Uncompressed Vectors on NVMe SSD via mmap()"]
-        O3["OS Page Cache manages hot vector memory"]
-        O4["Balanced Latency (5-10ms) & 75% Cost Reduction"]
+    subgraph MMAP["2. Memory-mapped: Qdrant on_disk, Annoy"]
+        O1["Graph in RAM or mmap"]
+        O2["Full vectors in files, read through mmap"]
+        O3["OS page cache keeps hot pages in RAM"]
+        O4["Latency depends on cache hit rate and SSD"]
     end
 
-    subgraph QuantizedDisk["3. Quantized In-Memory + Disk Re-Score"]
-        Q1["Compressed PQ/SQ8 Vectors in RAM for ANN Search"]
-        Q2["Exact FP32 Vectors fetched from NVMe for Top-100 Re-Scoring"]
-        Q3["Handles Billions of Vectors on Modest Hardware"]
+    subgraph QuantizedDisk["3. Quantized in RAM + rescoring from disk"]
+        Q1["SQ8 / PQ / BQ codes in RAM for traversal"]
+        Q2["Full vectors on NVMe for the top candidates"]
+        Q3["Billions of vectors on modest hardware"]
     end
 
     StorageModel --> PureRAM
@@ -1755,48 +1846,287 @@ graph TD
     StorageModel --> QuantizedDisk
 ```
 
+| Layout | RAM per 1M x 768-dim vectors (approx.) | p99 driver | Fails when |
+| --- | --- | --- | --- |
+| All in RAM, float32 | 2.9 GiB vectors + graph | CPU | The dataset outgrows the node. |
+| Mmap, cold cache | Graph + page cache you can spare | SSD random reads | Working set exceeds page cache; network storage. |
+| SQ8 in RAM + originals on disk | ~0.7 GiB codes + graph | Rescoring reads | Oversampling is set higher than the IOPS budget. |
+| BQ in RAM + originals on disk | ~0.09 GiB codes + graph | Rescoring reads | The model does not tolerate 1-bit codes (Stage 3.7). |
+
 ### 4.5 Deep Dive into Pinecone Serverless Architecture
 
-Pinecone's **Serverless Architecture** decouples compute from storage to achieve multi-tenant cost efficiency:
+Pinecone serverless separates compute from storage so that idle indexes cost little:
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor Client as API Client
-    participant Router as Global Edge Router
-    participant Worker as Ephemeral Read Worker (Stateless)
-    participant NVMe as Local NVMe Cache
-    participant S3 as Object Storage (AWS S3)
+    participant Router as Request router
+    participant Worker as Query worker (stateless)
+    participant NVMe as Local SSD cache
+    participant S3 as Object storage
 
-    Client->>Router: Query Vector Q + Namespace
-    Router->>Worker: Route request to active worker
-    Worker->>NVMe: Check if index partitions reside in local NVMe cache
-    alt Cache Miss
-        Worker->>S3: Stream compressed vector chunks from S3
-        S3-->>Worker: Streamed bytes
-        Worker->>NVMe: Warm local SSD cache
+    Client->>Router: Query vector + namespace
+    Router->>Worker: Route to a worker for this index
+    Worker->>NVMe: Are the needed index files cached?
+    alt Cache miss
+        Worker->>S3: Fetch index files
+        S3-->>Worker: Bytes
+        Worker->>NVMe: Warm the cache
     end
-    Worker->>Worker: Compute ANN search over cached partition
-    Worker-->>Client: Return Top-K Neighbors (<25ms)
+    Worker->>Worker: ANN search over cached files
+    Worker-->>Client: Top-k matches
 ```
 
-- **Separation of Storage & Compute**: Indexes are stored durably in cloud object storage (S3/GCS), cutting idle storage costs by over **90%** compared to provisioning dedicated EC2 instances with persistent RAM.
-- **Dynamic Worker Rehydration**: Query workers pull index slices onto fast local NVMe drives on-demand.
-- **Trade-off**: Cold starts on infrequently queried namespaces incur a **50ms–200ms** latency spike on initial access while data warms from S3.
+- **Storage and compute apart**: the durable copy of the index sits in object storage, so you pay for compute only while queries run.
+- **Cache warming**: workers pull index files onto local SSD on demand.
+- **Trade-off**: the first queries against a namespace that is not cached are slower than steady-state queries. Measure cold and warm latency separately if traffic per tenant is sparse.
 
 ### 4.6 Exhaustive Head-to-Head Engine Comparison
 
-| Feature / Metric | PostgreSQL (`pgvector`) | Qdrant | Pinecone Serverless | Milvus | Weaviate |
+| Feature | PostgreSQL (`pgvector`) | Qdrant | Pinecone Serverless | Milvus | Weaviate |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Core Language** | C | **Rust** | Proprietary | C++ / Go | Go |
-| **Open Source?** | Yes (PostgreSQL License)| **Yes (Apache 2.0)** | No (Proprietary SaaS) | Yes (Apache 2.0) | Yes (BSD-3) |
-| **Max Practical Scale** | 10M–50M vectors | **100M–500M+ per node** | Billions (Managed) | Billions (Distributed) | 100M+ |
-| **Vector Storage** | Table pages on disk | **NVMe MMAP / RAM** | S3 + Local NVMe | MinIO / S3 Chunks | RAM / Virtual Mem |
-| **HNSW Implementation**| Multi-layer HNSW (plus IVFFlat) | **Multi-layer HNSW** | Proprietary Graph | Knowhere / Faiss | Custom HNSW |
-| **Payload Filtering** | Full SQL (`WHERE`) | **Single-Stage Filter**| Metadata Pre-filter | Boolean Expression | Inverted Index |
-| **ACID Guarantees** | **Full Relational ACID**| Eventual / WAL | Eventual Consistency | Eventual / Log-based | Eventual Consistency|
-| **Quantization** | `halfvec` (FP16), `bit` + `binary_quantize` | **INT8 SQ, PQ, BQ** | Automatic Managed | SQ8, PQ, BQ | SQ8, PQ |
-| **Deployment Footprint**| Standard Postgres | **Single lightweight binary** | Zero-Ops API | Multi-pod Kubernetes | Container cluster |
+| **Core language** | C | Rust | Proprietary | Go and C++ | Go |
+| **License** | PostgreSQL License | Apache 2.0 | Proprietary SaaS | Apache 2.0 | BSD-3 |
+| **Practical scale** | Tens of millions per node | Hundreds of millions per node, more with sharding | Managed, billions | Billions, distributed | Hundreds of millions, more with sharding |
+| **Vector storage** | Table and index pages | RAM or mmap files per segment | Object storage + SSD cache | Segment files in object storage | RAM / mmap per shard |
+| **ANN indexes** | HNSW, IVFFlat | HNSW (plus exact) | Proprietary | HNSW, IVF variants, DiskANN, GPU indexes | HNSW, flat, dynamic |
+| **Filtering** | Full SQL `WHERE`, iterative scans | Payload indexes, filter-aware HNSW | Metadata filters | Boolean expressions, scalar indexes | Inverted index, filter-aware HNSW |
+| **Transactions** | Full ACID | Per-point, WAL-backed | Eventual | Tunable consistency levels | Tunable consistency |
+| **Quantization** | `halfvec`, `bit` + `binary_quantize` | SQ8, PQ, BQ (1, 1.5, 2-bit) | Managed | SQ8, PQ, RaBitQ (2.6) | SQ, PQ, BQ, RQ |
+| **Deployment** | Any PostgreSQL | One binary or a cluster | API only | Standalone or Kubernetes cluster | Container or cluster |
+
+Scale figures are orders of magnitude, not limits. They depend on dimensions, quantization, filters and hardware, which is why 4.11 estimates capacity instead of reading it from a table.
+
+### 4.7 Inside a Qdrant Collection: Points, Segments and Payload
+
+A Qdrant **point** is an id (unsigned integer or UUID), one or more vectors (named vectors let one point hold a dense, a sparse and a multi-vector side by side) and a JSON payload. Points live in **segments**. Writes go to small appendable segments; the optimizer merges them into larger segments and builds the HNSW graph once a segment crosses `indexing_threshold` (in kilobytes). This is the segmented write path of Stage 6.4, and it explains why `indexed_vectors_count` can lag `points_count`.
+
+```mermaid
+flowchart TD
+    Coll["Collection: support"] --> Shard1["Shard 0"]
+    Coll --> Shard2["Shard 1"]
+    Shard1 --> WAL["WAL"]
+    Shard1 --> SegA["Appendable segment: no HNSW yet, scanned exactly"]
+    Shard1 --> SegB["Optimized segment: HNSW + payload indexes"]
+    SegB --> Vec["Vector storage: RAM or mmap"]
+    SegB --> Quant["Quantized codes"]
+    SegB --> Pay["Payload storage + indexes"]
+    SegB --> Graph["HNSW graph"]
+```
+
+Creating a collection and reading its state back (tested against Qdrant 1.20):
+
+```bash
+curl -s -X PUT http://localhost:6333/collections/support -H 'Content-Type: application/json' -d '{
+  "vectors": { "size": 4, "distance": "Cosine" }
+}'
+curl -s -X PUT "http://localhost:6333/collections/support/points?wait=true" -H 'Content-Type: application/json' -d '{
+  "points": [
+    { "id": 1, "vector": [0.9, 0.1, 0, 0], "payload": { "tenant_id": "acme" } },
+    { "id": 2, "vector": [0.8, 0.2, 0, 0], "payload": { "tenant_id": "globex" } }
+  ]
+}'
+curl -s http://localhost:6333/collections/support
+```
+
+| Field in `GET /collections/{name}` | Meaning | What to do with it |
+| --- | --- | --- |
+| `status` | `green` (ready), `yellow` (optimizing), `grey` (optimizations pending until triggered), `red` (error) | Alert on `red`; expect `yellow` after bulk loads. |
+| `optimizer_status` | `ok` or an error string | An error here means segments are not being merged or indexed. |
+| `points_count` | Live points | Compare with your source of truth after a backfill. |
+| `indexed_vectors_count` | Vectors already covered by an HNSW graph | Far below `points_count` means queries are scanning unindexed segments. |
+| `segments_count` | Segments across local shards | Many small segments slow queries; the optimizer should merge them. |
+| `config.hnsw_config`, `config.optimizer_config` | Effective settings, including defaults | Check `m`, `ef_construct`, `indexing_threshold` and `deleted_threshold` here, not in your client code. |
+
+### 4.8 Inside Milvus: Growing and Sealed Segments, Consistency Levels
+
+Milvus splits the same ideas across services. Inserts go through the proxy to the WAL (a message log), are applied to **growing segments** that query nodes search without an ANN index, and are **flushed** to object storage as **sealed segments** once they reach a size or time limit. Index nodes then build the vector index for each sealed segment. A search fans out to the query nodes holding the relevant segments and merges their top-k.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant P as Proxy
+    participant L as WAL (log service)
+    participant D as Data / streaming node
+    participant S as Object storage
+    participant I as Index node
+    participant Q as Query node
+
+    C->>P: insert(rows)
+    P->>L: append with timestamp
+    L-->>D: consume
+    D->>Q: growing segment, searchable by brute force
+    D->>S: flush sealed segment
+    S-->>I: build HNSW / IVF for the segment
+    I->>S: write index files
+    S-->>Q: load sealed segment + index
+    C->>P: search(vector, consistency_level)
+    P->>Q: query growing + sealed segments
+    Q-->>C: merged top-k
+```
+
+Because every write carries a timestamp, Milvus lets each query choose how fresh its view must be:
+
+| Consistency level | A search waits until the query node has applied... | Use for |
+| --- | --- | --- |
+| `Strong` | every write before the search's timestamp | Read-after-write tests, low write rates |
+| `Bounded` (default) | writes older than a small staleness window | Most production search |
+| `Session` | the writes made by this client | A user who must see their own upload |
+| `Eventually` | nothing, it searches immediately | Highest throughput, analytics |
+
+```python
+from pymilvus import MilvusClient
+
+client = MilvusClient("http://localhost:19530")
+hits = client.search(
+    collection_name="docs",
+    data=[[0.12, -0.03, 0.88, 0.40]],
+    limit=5,
+    filter='tenant == "acme"',
+    output_fields=["title"],
+    search_params={"metric_type": "COSINE", "params": {"ef": 64}},
+    consistency_level="Strong",     # override the collection default for this call
+)
+```
+
+### 4.9 The Same Query in Six APIs
+
+Every engine names the same concepts differently. Learn the mapping once and the APIs become syntax.
+
+| Concept | pgvector | Qdrant | Milvus | Weaviate | Chroma | Elasticsearch |
+| --- | --- | --- | --- | --- | --- | --- |
+| Container | table + index | collection | collection | collection | collection | index |
+| Record | row | point | entity | object | record (id, embedding, metadata, document) | document |
+| Metadata | columns | payload | scalar fields / dynamic field | properties | metadata | fields |
+| Query-time recall knob | `hnsw.ef_search` | `params.hnsw_ef` | `params.ef` | `ef` in the vector index config | `search_ef` in the collection's HNSW settings | `num_candidates` |
+| Filter | `WHERE` | `filter` | `filter` expression | `filters` | `where` | `filter` inside `knn` |
+| Tenant unit | column, partition, partial index | payload key with `is_tenant`, or shard key | partition key | tenant | collection or metadata | index, routing, or field |
+
+"Top 5 nearest documents for tenant `acme`":
+
+```sql
+-- pgvector
+SELECT id, title FROM docs WHERE tenant = 'acme' ORDER BY embedding <=> $1 LIMIT 5;
+```
+
+```bash
+# Qdrant REST
+curl -s -X POST http://localhost:6333/collections/docs/points/query -H 'Content-Type: application/json' -d '{
+  "query": [0.12, -0.03, 0.88, 0.40], "limit": 5, "with_payload": ["title"],
+  "filter": { "must": [ { "key": "tenant", "match": { "value": "acme" } } ] }
+}'
+```
+
+```python
+# Weaviate client v4
+import weaviate
+from weaviate.classes.query import Filter, MetadataQuery
+
+with weaviate.connect_to_local() as client:
+    docs = client.collections.get("Docs")
+    res = docs.query.near_vector(
+        near_vector=[0.12, -0.03, 0.88, 0.40],
+        limit=5,
+        filters=Filter.by_property("tenant").equal("acme"),
+        return_metadata=MetadataQuery(distance=True),
+    )
+    for obj in res.objects:
+        print(obj.properties["title"], obj.metadata.distance)
+```
+
+```python
+# Chroma
+import chromadb
+
+client = chromadb.PersistentClient(path="./chroma-data")
+docs = client.get_or_create_collection("docs")
+docs.add(ids=["a1", "g1"], embeddings=[[0.1, 0.0, 0.9, 0.4], [0.9, 0.1, 0.0, 0.0]],
+         metadatas=[{"tenant": "acme"}, {"tenant": "globex"}], documents=["Reset a password", "Billing hold"])
+res = docs.query(query_embeddings=[[0.12, -0.03, 0.88, 0.40]], n_results=5, where={"tenant": "acme"})
+print(res["ids"][0], res["distances"][0])
+```
+
+The Milvus and Elasticsearch forms are in 4.8 and 4.3. Two differences bite when porting code: **score direction** (Qdrant and Elasticsearch return similarity, higher is better; pgvector, Chroma and Weaviate's `distance` return distance, lower is better) and **default metric** (Chroma defaults to squared L2, so cosine-trained embeddings need the collection configured for cosine or normalised vectors).
+
+### 4.10 Consistency, Durability & Transactions Compared
+
+| Engine | Write acknowledged when | Read sees a write | Multi-record transaction | Backup unit |
+| --- | --- | --- | --- | --- |
+| pgvector | WAL is flushed (`synchronous_commit`), optionally on sync replicas | Immediately on the primary; replicas lag | Yes, full ACID with other tables | `pg_dump`, base backup + WAL archive |
+| Qdrant | Written to the WAL of `write_consistency_factor` replicas; `wait=true` also waits until applied | After apply; `consistency` read parameter across replicas | No, per point (batches are not atomic across shards) | Collection or full snapshot |
+| Milvus | Appended to the WAL | Depends on the query's consistency level (4.8) | No | Backup tool copying segment files and metadata |
+| Weaviate | Per consistency level `ONE` / `QUORUM` / `ALL` | Same, plus async repair between replicas | No | Backup modules to object storage |
+| Pinecone | Accepted by the service | Eventually; freshness is usually seconds | No | Collections / backups in the service |
+
+The practical consequence: when vectors must change atomically with business rows (a product, its price and its embedding), pgvector gives that for free and every other engine needs an outbox or change-data-capture pipeline (Stage 6.6) plus idempotent upserts.
+
+### 4.11 Choosing an Engine with a Capacity Estimate
+
+Start from numbers: vector count in 12-24 months, dimensions, the recall target, the filter pattern and the write rate. Then size memory per layout with the starter's estimator:
+
+```python
+from src.learn_vector_databases.geometry import estimate_memory
+
+for dtype in ("float32", "float16", "int8", "binary"):
+    est = estimate_memory(count=100_000_000, dimensions=768, m=16, dtype=dtype)
+    print(f"{dtype:>8}: vectors {est.vectors_bytes / 2**30:6.1f} GiB, "
+          f"graph {est.graph_bytes / 2**30:5.1f} GiB, total {est.total_gib:6.1f} GiB")
+```
+
+```text
+ float32: vectors  286.1 GiB, graph  11.9 GiB, total  298.0 GiB
+ float16: vectors  143.1 GiB, graph  11.9 GiB, total  155.0 GiB
+    int8: vectors   71.5 GiB, graph  11.9 GiB, total   83.4 GiB
+  binary: vectors    8.9 GiB, graph  11.9 GiB, total   20.9 GiB
+```
+
+Multiply by the replication factor and add 30-50% for payloads, segment overhead and headroom for optimizer merges. 100 million float32 vectors with two replicas is roughly 800 GiB of RAM; the same data as SQ8 codes in RAM with originals on disk is closer to 230 GiB of RAM plus about 600 GiB of NVMe. That difference, not a benchmark chart, usually decides between "one large pgvector node", "a quantized Qdrant cluster" and "a managed service".
+
+```mermaid
+flowchart TD
+    Start["New vector workload"] --> Q1{"Already on PostgreSQL and under ~50M vectors?"}
+    Q1 -- yes --> Q2{"Need joins or ACID with business rows?"}
+    Q2 -- yes --> PG["pgvector"]
+    Q2 -- no --> PG2["pgvector first; revisit at scale"]
+    Q1 -- no --> Q3{"Team can run stateful clusters?"}
+    Q3 -- no --> Managed["Managed: Pinecone, Qdrant Cloud, Zilliz, Weaviate Cloud"]
+    Q3 -- yes --> Q4{"Full-text search is the core product?"}
+    Q4 -- yes --> ES["Elasticsearch / OpenSearch"]
+    Q4 -- no --> Q5{"Billions of vectors, separate compute and storage?"}
+    Q5 -- yes --> Milvus["Milvus"]
+    Q5 -- no --> Qdrant["Qdrant or Weaviate"]
+```
+
+### 4.12 Pitfalls
+
+| Pitfall | Symptom | Fix |
+| --- | --- | --- |
+| Porting code without checking score direction | Results come back in reverse order, or a `score > 0.8` threshold drops everything | Check whether the API returns distance or similarity; convert once in your client layer. |
+| Chroma (or any engine) left on its default metric | Cosine-trained embeddings rank oddly; distances well above 1 | Configure cosine at collection creation or normalise vectors before insert. |
+| Treating `points_count` as "searchable via HNSW" | Latency grows after a bulk load; `indexed_vectors_count` far below `points_count` | Wait for `status: green`, or check the optimizer; do not benchmark during indexing. |
+| Reading a scale number from a vendor table | The cluster runs out of RAM well before the advertised size | Size with 4.11: vectors + graph + payload, times replicas, plus headroom. |
+| Picking Milvus distributed for a 5M-vector app | Days spent on etcd, object storage and message queues | Use Milvus standalone or Lite, or a single-node engine, until scale requires more. |
+| Assuming cross-record transactions in a vector database | A product row and its vector disagree after a partial failure | Use pgvector for atomicity, or an outbox plus idempotent upserts. |
+| Running Redis vector search without a memory limit plan | `OOM command not allowed when used memory > 'maxmemory'` | Budget RAM for vectors and the graph; use quantized types or another engine for large corpora. |
+
+### 4.13 Best Practices
+
+- **Prototype on the engine you will run**: semantics differ (score direction, filters, consistency), so a prototype on Chroma does not validate a Milvus deployment.
+- **Keep the embedding pipeline outside the database**: built-in vectorizers are convenient, but owning the model call makes migrations (M5) and batching explicit.
+- **Estimate capacity before choosing**: one page of arithmetic (4.11) rules out more options than any feature matrix.
+- **Read effective configuration from the server**: defaults change between versions; `GET /collections/{name}` or `\d+` in psql shows what is really set.
+- **Prefer boring operations**: the engine your team can back up, restore and upgrade at 3 a.m. beats a slightly faster one it cannot.
+- **Write an engine-neutral repository layer**: one interface for upsert, delete and filtered search keeps a later engine switch to a few hundred lines.
+
+### 4.14 Hands-on Exercise
+
+1. Start Qdrant (Stage 1.3), run the two `curl` commands in 4.7, then call `GET /collections/support`. **Expected:** `points_count: 2`, `indexed_vectors_count: 0`, because the segment is far below `indexing_threshold`; queries are exact until it grows.
+2. Use `estimate_memory` to size 30 million 1,536-dim vectors at `m=16` in float32 and int8, with a replication factor of 2. **Expected:** about 172 GiB (float32) and 43 GiB (int8) of vectors per replica, plus 3.6 GiB of layer-0 graph in both cases; double everything for two replicas.
+3. Port the pgvector query in 4.9 to one other engine of your choice and write down how its score differs. **Expected:** the same top-5 ids for the same normalised vectors, with distance turned into similarity (or the reverse).
+
+Solutions: [`src/learn_vector_databases/geometry.py`](src/learn_vector_databases/geometry.py) (`estimate_memory`), [`tests/test_geometry.py`](tests/test_geometry.py), and the commands in 4.7 and 4.9.
 
 [Back to top ⤴️](#-table-of-contents)
 
@@ -1804,176 +2134,303 @@ sequenceDiagram
 
 ## 5. Stage 5: Filtering, Multi-Tenancy & Hybrid Search
 
-Real queries carry business constraints: a tenant, a permission, a date range, an exact keyword. This stage shows why naive filtering breaks ANN recall, how engines filter inside the graph, how to isolate tenants, and how to fuse dense and sparse results.
+Real queries carry business constraints: a tenant, a permission, a date range, an exact keyword. This stage shows why naive filtering breaks ANN recall, how engines filter inside the graph and plan by selectivity, how to isolate tenants, and how to fuse dense and lexical results. You need Stage 2 (HNSW) and the starter project; the SQL parts use the pgvector container from Stage 1.3.
 
 ### 5.1 The Filtering Dilemma: Post-Filtering vs Pre-Filtering Recall Collapse
 
-In production applications, vector queries almost never search the entire database in isolation. They are constrained by **business metadata**:
-- *"Find similar documents created by User #42 in the year 2026."*
-- *"Find matching products in the 'Electronics' category with price under $200."*
+Production vector queries rarely search the whole collection. They are constrained by metadata:
 
-Combining metadata filters with vector search presents a major algorithmic dilemma:
+- "Find similar documents created by user 42 in 2026."
+- "Find matching products in Electronics under $200."
+
+There are two naive ways to combine a filter with an ANN index, and both fail somewhere:
 
 ```mermaid
 flowchart TD
-    subgraph PostFilter["1. Post-Filtering (Filter After Search) - FAILS ON HIGH SELECTIVITY"]
-        P1["ANN Vector Search retrieves Global Top 10 Nearest Vectors"]
-        P1 --> P2["Apply Metadata Filter: WHERE category = 'Electronics'"]
-        P2 --> P3["Result: 9 out of 10 rejected! Only 1 or 0 results returned! (Recall Collapse)"]
+    subgraph PostFilter["1. Post-filtering: search, then filter"]
+        P1["ANN search returns the global top ef candidates"]
+        P1 --> P2["Apply WHERE category = 'Electronics'"]
+        P2 --> P3["Selective filter: most candidates rejected, fewer than k rows left"]
     end
 
-    subgraph PreFilter["2. Naive Pre-Filtering (Filter Before Search) - SLOW"]
-        R1["Evaluate Metadata Index: Collect 50,000 matching IDs"]
-        R1 --> R2["Brute-force exact kNN scan on those 50,000 vectors"]
-        R2 --> R3["Result: Slower Query Latency (Cannot leverage HNSW graph)"]
+    subgraph PreFilter["2. Pre-filtering: filter, then brute force"]
+        R1["Payload index returns every matching id"]
+        R1 --> R2["Exact distance on each match"]
+        R2 --> R3["Permissive filter: scores a large share of the collection"]
     end
 ```
 
-1. **Post-Filtering**: Runs standard HNSW search first to fetch the Top-$K$ neighbors, then discards candidates that do not match the filter.
-   - **The Collapse**: If only 0.5% of documents match the filter condition, the top-10 nearest neighbors from HNSW will likely contain **zero** matching items, returning an empty result set!
-2. **Naive Pre-Filtering**: Queries the metadata index first to find all matching document IDs, then performs a brute-force exact scan on those IDs.
-   - **The Bottleneck**: Bypasses the HNSW graph, causing high query latency when the matching candidate set is large (e.g. 100,000 items).
+1. **Post-filtering** runs the normal HNSW search for `ef` candidates and drops the ones that fail the filter. If 0.5% of documents match, the expected number of matches among 40 candidates is 0.2, so the result is usually empty.
+2. **Pre-filtering** resolves the filter first and computes exact distances to every match. Recall is perfect, but when the filter matches 50% of a 100-million-vector collection, that is a 50-million-vector scan.
 
 ### 5.2 Single-Stage Payload-Filtered HNSW Graph Traversal
 
-Modern vector engines (pioneered by **Qdrant**) solve the filtering dilemma with **Single-Stage Filtered Graph Traversal**:
+The third option, used by Qdrant, Weaviate, Milvus, Lucene and the starter, applies the filter **during** the graph walk:
 
 ```mermaid
 flowchart TD
-    Query["Query Q with Filter: [tenant_id = 'acme' AND price < 500]"] --> Entry["Enter HNSW Top Layer at Node A"]
-    
-    Entry --> Step1{"Evaluate Neighbor Node B"}
-    Step1 --> Check{"Does Node B pass metadata filter?"}
-    
-    Check -- Yes --> Traverse["Add Node B to Candidate Queue & Move Forward"]
-    Check -- No --> Passthrough["DO NOT add Node B to results, BUT USE its graph edges to bridge to Node C!"]
-    
-    Passthrough --> Step2["Reach Node C (Passes filter!)"]
-    Traverse & Step2 --> FinalResults["Top-K Filtered Results with 100% Precision and Fast Graph Speed!"]
+    Query["Query q with filter tenant = 'acme' AND price < 500"] --> Entry["Greedy descent to layer 0"]
+    Entry --> Pop["Pop the closest unexpanded candidate"]
+    Pop --> Nbrs["Score its neighbours"]
+    Nbrs --> Check{"Neighbour passes the filter?"}
+    Check -- yes --> Admit["Add to candidates AND to results"]
+    Check -- no --> Bridge["Add to candidates only: it can still route the search"]
+    Admit --> Stop{"results full and next candidate worse than worst result?"}
+    Bridge --> Stop
+    Stop -- no --> Pop
+    Stop -- yes --> Done["Return the k best matching nodes"]
 ```
 
-#### How Single-Stage Filtered HNSW Works:
-1. The search algorithm navigates the HNSW graph as normal.
-2. At each node evaluation, the engine checks the payload condition using a secondary payload index (e.g. in-memory boolean bitmap or roaring bitmap).
-3. **If a node fails the filter**, it is **not** added to the top-$K$ candidate result set, **but the search algorithm is allowed to hop through it** as a navigational bridge to reach valid nodes further in the graph!
-4. Graph connectivity is preserved, completely preventing both recall collapse and brute-force degradations.
+How it works:
 
-### 5.3 Multi-Tenancy Isolation Patterns: Namespaces vs Collections vs Partition Keys
+1. The search navigates the graph as usual.
+2. Each visited node is checked against the filter, typically with a bitmap from the payload index (5.6) rather than by parsing JSON.
+3. A node that fails the filter is **not** added to the results, but its edges are still followed, so it acts as a bridge to matching nodes further away.
+4. The search stops only when it holds `ef` **matching** results and no candidate can improve them.
 
-When building multi-tenant B2B SaaS platforms hosting thousands of enterprise customers, isolating tenant data is critical:
+This keeps recall high for moderately selective filters. It has its own failure mode: as the filter gets more selective, the walk must cross more non-matching nodes before it fills `ef` matching slots, so the cost climbs toward a full scan. If the matching nodes are not connected to each other through short paths, the walk can also miss them. Engines answer both problems in two ways: they build extra graph links among points that share a payload value (Qdrant's `payload_m`, 5.7), and a **query planner** switches to pre-filtering when the filter is very selective (5.4).
 
-| Pattern | Architectural Mechanism | Pros | Cons / Scaling Limits |
+### 5.3 Measuring the Three Strategies in the Starter
+
+[`src/learn_vector_databases/filtering.py`](src/learn_vector_databases/filtering.py) implements all three strategies over the starter HNSW and counts distance computations, which is the dominant cost of a vector query.
+
+```python
+from src.learn_vector_databases.filtering import (
+    CountingHNSW, PayloadIndex, build_dataset, in_graph_search, post_filter_search, pre_filter_search,
+)
+from src.learn_vector_databases.vectordb import DistanceMetric
+
+items = build_dataset(points=2000, dims=32)            # payload: bucket 0..99, tenant t0..t49
+for it in items:
+    it.payload["in_2"] = it.payload["bucket"] < 2      # a filter that matches about 2% of rows
+
+hnsw = CountingHNSW(dimensions=32, metric=DistanceMetric.COSINE, M=16, ef_construction=64)
+payload_index = PayloadIndex()
+for it in items:
+    hnsw.add(it)
+    payload_index.add(it)
+
+q, cond = items[0].vector, {"in_2": True}
+for result in (post_filter_search(hnsw, q, 10, cond),
+               in_graph_search(hnsw, payload_index, q, 10, cond),
+               pre_filter_search(hnsw, payload_index, q, 10, cond)):
+    print(result.strategy, len(result.hits), result.distance_calls)
+```
+
+`python -m src.learn_vector_databases.filtering` runs the full experiment: 2,000 clustered 32-dim vectors, 25 queries, `ef_search = 40`, recall@10 against exact filtered search.
+
+| Filter matches | Strategy | Recall@10 | Distance computations |
+| --- | --- | --- | --- |
+| 50% (965 rows) | post-filter | 1.000 | 195 |
+| 50% | in-graph | 1.000 | 214 |
+| 50% | pre-filter | 1.000 | 965 |
+| 10% (182 rows) | post-filter | 0.332 | 195 |
+| 10% | in-graph | 1.000 | 953 |
+| 10% | pre-filter | 1.000 | 182 |
+| 2% (34 rows) | post-filter | 0.048 | 195 |
+| 2% | in-graph | 1.000 | 2,058 |
+| 2% | pre-filter | 1.000 | 34 |
+| 0.5% (9 rows) | post-filter | 0.009 | 195 |
+| 0.5% | in-graph | 1.000 | 2,058 |
+| 0.5% | pre-filter | 1.000 | 9 |
+
+Three lessons come out of one table:
+
+- **Post-filtering costs the same at every selectivity and its recall falls with it**: at 2% it finds about one row in twenty.
+- **In-graph filtering keeps recall, but its cost rises as the filter tightens**: at 2% it visits every node (2,058 calls is the whole graph plus the descent), because it never collects 40 matching results and so never meets its stopping condition.
+- **Pre-filtering is cheapest exactly where in-graph is most expensive.** No single strategy wins, which is why engines plan.
+
+| Line / API | Role | What happens at runtime |
+| --- | --- | --- |
+| `CountingHNSW._distance` | Instrumentation | Every distance call increments a counter; that number tracks query CPU. |
+| `PayloadIndex.add` | Bitmap index | Sets bit `offset` in one Python-int bitmap per `(field, value)` pair. |
+| `match_all(cond)` | Filter resolution | ANDs the bitmaps of each condition: one big-integer operation per condition. |
+| `index._search_layer(..., accept=...)` | In-graph filter | `accept` decides admission to the results; every visited node is still expanded. |
+| `pre_filter_search` | Exact over matches | Iterates the set bits and scores only those rows. |
+
+### 5.4 Query Planning by Cardinality
+
+A planner estimates how many points match the filter and picks a strategy before touching the graph:
+
+```mermaid
+flowchart TD
+    F["Filter conditions"] --> Est["Estimate matching points from payload index statistics"]
+    Est --> Small{"matches below threshold?"}
+    Small -- yes --> Pre["Pre-filter: payload index lookup + exact scoring"]
+    Small -- no --> Wide{"filter rejects most of the collection?"}
+    Wide -- yes --> Graph["Filtered graph walk, helped by payload-specific links"]
+    Wide -- no --> Plain["Filtered graph walk, filter checked per visited node"]
+```
+
+The starter's version is a few lines:
+
+```python
+from src.learn_vector_databases.filtering import planned_search
+
+res = planned_search(hnsw, payload_index, q, 10, {"in_2": True}, brute_force_below=200)
+print(res.strategy)        # planned->pre-filter: 34 matches is under the threshold
+```
+
+With `brute_force_below=200` the planner picked the cheapest exact strategy in every row of the 5.3 experiment: in-graph at 50% (214 calls) and pre-filter at 10%, 2% and 0.5% (182, 34 and 9 calls), all at recall 1.000.
+
+How the real engines do it:
+
+| Engine | Estimate from | Switches to exact scan when | Knob |
+| --- | --- | --- | --- |
+| Qdrant | Cardinality estimate from payload indexes | Estimated matches fall below `full_scan_threshold` (in KB of vectors, default 10,000) | `hnsw_config.full_scan_threshold`, per-query `params.exact` |
+| pgvector | PostgreSQL statistics (`ANALYZE`) | The cost model prefers a B-tree / bitmap scan plus sort over the HNSW scan | Indexes you create, `hnsw.iterative_scan` |
+| Weaviate | Filter result size | The filter matches fewer than `flatSearchCutoff` objects (default 40,000) | `flatSearchCutoff` in the vector index config |
+| Milvus | Expression evaluation per segment | Implementation-specific per index type | Search params per index |
+
+Unindexed payload fields defeat the planner: without a payload index there is no estimate, and every visited node needs a payload read. Index every field you filter on.
+
+### 5.5 Filtering in pgvector: Iterative Scans, Partial Indexes and B-trees
+
+pgvector's HNSW scan returns candidates in distance order and PostgreSQL applies `WHERE` on top, which is post-filtering. [`sql/04_filtering.sql`](sql/04_filtering.sql) loads 20,000 rows where tenant 1 owns 40% and 97 small tenants share the rest (about 0.6% each), then shows the problem and three fixes. Output from `pgvector/pgvector:pg17` with pgvector 0.8.7:
+
+```text
+NOTICE:  iterative_scan=off returned 1 of 10 rows
+NOTICE:  iterative_scan=relaxed_order returned 10 of 10 rows
+NOTICE:  filtered recall@10 = 1.00000000000000000000
+NOTICE:  plan: Limit   ->  Index Scan using tickets_hnsw_t1 on tickets ...
+```
+
+**Fix 1: iterative index scans (0.8.0+).** The scan keeps walking the graph until `LIMIT` rows pass the filter or `hnsw.max_scan_tuples` is reached.
+
+```sql
+SET hnsw.iterative_scan = relaxed_order;   -- or strict_order to keep exact distance order
+SET hnsw.max_scan_tuples = 20000;          -- upper bound on visited tuples per scan
+SELECT id FROM tickets
+WHERE tenant_id = 37
+ORDER BY embedding <=> (SELECT embedding FROM tickets WHERE id = 1)
+LIMIT 10;
+```
+
+**Fix 2: a partial HNSW index for a large tenant.** The planner uses it whenever the query repeats the predicate, and the walk only sees that tenant's rows.
+
+```sql
+CREATE INDEX tickets_hnsw_t1 ON tickets USING hnsw (embedding vector_cosine_ops) WHERE tenant_id = 1;
+```
+
+**Fix 3: a B-tree on the filter column for small tenants.** For a few hundred rows, exact scoring is cheaper and exact. With the index present the planner picks it on its own:
+
+```text
+ Limit
+   ->  Sort
+         Sort Key: ((tickets.embedding <=> (InitPlan 1).col1))
+         ->  Bitmap Heap Scan on tickets
+               Recheck Cond: (tenant_id = 37)
+               ->  Bitmap Index Scan on tickets_tenant
+```
+
+| Tenant shape | pgvector layout | Why |
+| --- | --- | --- |
+| Few large tenants | Partial HNSW index per large tenant, or list partitioning by tenant | Each graph contains only that tenant's rows. |
+| Many small tenants | B-tree on `tenant_id` + exact sort | A few hundred exact distances beat a graph walk. |
+| Mixed | Both, plus a shared HNSW index with `iterative_scan` for medium tenants | The cost model picks per query once `ANALYZE` has run. |
+
+### 5.6 Filter Optimization with Roaring Bitmaps
+
+To check a filter in nanoseconds during a graph hop, engines keep one compressed bitmap per indexed value instead of evaluating conditions on raw payloads:
+
+```mermaid
+flowchart LR
+    A["Bitmap: tenant = 'acme'"] --> AND["AND"]
+    B["Bitmap: year = 2026"] --> AND
+    AND --> R["Result bitmap: ids matching both"]
+    R --> Card["Cardinality = popcount, feeds the planner"]
+    R --> Test["Membership test per visited node"]
+```
+
+- **Compression**: Roaring bitmaps split the 32-bit id space into 65,536-id chunks and store each chunk as a sorted array of 16-bit values, a plain bitset or run-length runs, whichever is smallest.
+- **Speed**: membership of one id is a chunk lookup plus a bit test; AND and OR of two bitmaps work chunk by chunk without decompressing.
+- **Two jobs**: the same bitmap gives the planner its cardinality (`bit_count`) and gives the graph walk its per-node test.
+
+The starter's `PayloadIndex` uses an uncompressed Python integer as the bitmap, which shows the operations without the compression:
+
+```python
+idx = PayloadIndex()
+for i in range(10):
+    idx.add(VectorItem(f"x{i}", [0.0], {"tenant": "a" if i < 4 else "b", "even": i % 2 == 0}))
+both = idx.match_all({"tenant": "a", "even": True})   # bitmap AND
+print(PayloadIndex.cardinality(both), list(idx.iter_ids(both)))   # 2 ['x0', 'x2']
+```
+
+### 5.7 Multi-Tenancy Isolation Patterns: Namespaces vs Collections vs Partition Keys
+
+Multi-tenant SaaS products host thousands of customers in one deployment. The isolation pattern decides density, deletion cost and blast radius:
+
+| Pattern | Mechanism | Pros | Cons / limits |
 | :--- | :--- | :--- | :--- |
-| **Collection-Per-Tenant** | Each tenant gets an independent HNSW index / collection. | 100% hard physical isolation. Trivial tenant deletion. | **Horrible scaling**. 10,000 tenants creates 10,000 distinct HNSW graphs in RAM, crashing cluster memory. Fails when $T > 100$. |
-| **Namespace Isolation** | Partitioned logical namespaces within a single collection (e.g. Pinecone). | Clean logical separation; easier management than collections. | Still allocates metadata overhead per namespace. |
-| **Single Shared Collection with Partition Key Index (Recommended)** | All tenants share one collection. Every vector includes `tenant_id` in its payload. | **Maximum resource efficiency**. Supports millions of tenants on modest hardware. | Requires mandatory payload filtering on every query to prevent data leaks. |
+| **Collection per tenant** | Each tenant gets its own collection and HNSW index | Hard isolation; deleting a tenant is dropping a collection | Per-collection overhead (segments, WAL, threads, metadata); thousands of collections strain RAM and the control plane. |
+| **Namespace / partition per tenant** | Logical partitions inside one index (Pinecone namespaces, Milvus partitions) | Clean separation; queries touch one partition | Limits on partitions per collection; some per-partition overhead. |
+| **Shared collection + tenant key** | One collection, `tenant_id` in every payload, mandatory filter | Highest density; millions of tenants | Every query must carry the filter; isolation is a code-review concern. |
+| **Shared + tenant-aware index** | Shared collection, but the engine groups data and graph links by tenant | Density of a shared collection with per-tenant locality | Engine-specific configuration. |
+| **Tiered** | Small tenants shared; large tenants on dedicated shards or collections | Fits real, skewed tenant sizes | Placement logic and migrations between tiers. |
 
-#### Production Multi-Tenant Query in Qdrant (Python client)
+#### Qdrant: tenant-aware shared collection
+
+Qdrant can build the HNSW graph per tenant inside a shared collection instead of one global graph. Set `m: 0` to skip the global graph and `payload_m` to build links among points with the same tenant value, and mark the tenant field with `is_tenant` so storage is grouped by tenant. Tested against Qdrant 1.20:
+
+```bash
+curl -s -X PUT http://localhost:6333/collections/support -H 'Content-Type: application/json' -d '{
+  "vectors": { "size": 4, "distance": "Cosine" },
+  "hnsw_config": { "payload_m": 16, "m": 0 }
+}'
+curl -s -X PUT http://localhost:6333/collections/support/index -H 'Content-Type: application/json' -d '{
+  "field_name": "tenant_id",
+  "field_schema": { "type": "keyword", "is_tenant": true }
+}'
+curl -s -X PUT http://localhost:6333/collections/support/index -H 'Content-Type: application/json' -d '{
+  "field_name": "created_at", "field_schema": "datetime"
+}'
+
+curl -s -X POST http://localhost:6333/collections/support/points/query -H 'Content-Type: application/json' -d '{
+  "query": [1, 0, 0, 0],
+  "limit": 3,
+  "filter": { "must": [
+    { "key": "tenant_id", "match": { "value": "acme" } },
+    { "key": "created_at", "range": { "gte": "2026-09-15T00:00:00Z" } }
+  ] },
+  "params": { "hnsw_ef": 128 },
+  "with_payload": true
+}'
+```
+
+With `m: 0` a query **without** a tenant filter has no global graph to use and falls back to a full scan. That is acceptable, even useful, when every query must carry a tenant anyway.
+
+#### Production multi-tenant query in Qdrant (Python client)
 
 ```python
 from qdrant_client import QdrantClient
-from qdrant_client.models import Filter, FieldCondition, MatchValue
+from qdrant_client.models import FieldCondition, Filter, MatchValue
 
 client = QdrantClient(host="localhost", port=6333)
 
-# Search strictly within Tenant Acme Corp's private data boundary
-search_results = client.query_points(
+hits = client.query_points(
     collection_name="enterprise_knowledge",
     query=[0.012, -0.045, 0.219, 0.812],
     query_filter=Filter(
         must=[
-            # Hard Multi-Tenant Isolation
-            FieldCondition(
-                key="tenant_id",
-                match=MatchValue(value="tenant_acme_corp")
-            ),
-            # Business Permission Filter
-            FieldCondition(
-                key="is_confidential",
-                match=MatchValue(value=False)
-            )
+            FieldCondition(key="tenant_id", match=MatchValue(value="tenant_acme_corp")),   # isolation
+            FieldCondition(key="is_confidential", match=MatchValue(value=False)),          # permission
         ]
     ),
-    limit=5
+    limit=5,
 ).points
 ```
 
-### 5.4 Hybrid Search: Fusing Vector Proximity with Inverted Text Indexes
+### 5.8 Enterprise Multi-Tenancy in Milvus & Weaviate
 
-Modern vector databases (Qdrant, Milvus, Weaviate) embed native inverted indexes directly into the vector engine, allowing unified **Hybrid Search** with a single API call:
+#### A. Milvus partition keys
 
-```python
-# Unified Hybrid Search with Reciprocal Rank Fusion in Qdrant v1.10+
-from qdrant_client.models import Prefetch, FusionQuery, Fusion, SparseVector
-
-results = client.query_points(
-    collection_name="all_documents",
-    prefetch=[
-        # Sub-query 1: Dense Vector Search
-        Prefetch(
-            query=[0.012, -0.045, 0.111, 0.999],
-            using="dense_vector",
-            limit=25
-        ),
-        # Sub-query 2: Sparse SPLADE / BM25 Lexical Search
-        Prefetch(
-            # token ids and weights from your sparse encoder (SPLADE, BM25) for "CVE-2024-38077 buffer overflow"
-            query=SparseVector(indices=[1012, 4471, 20977], values=[2.1, 0.7, 1.3]),
-            using="sparse_lexical",
-            limit=25
-        )
-    ],
-    # Fuse candidate lists using Reciprocal Rank Fusion in real-time
-    query=FusionQuery(fusion=Fusion.RRF),
-    limit=10
-)
-```
-
-### 5.5 Dynamic Tenant Rebalancing & Mitigating "Noisy Neighbors"
-
-In multi-tenant SaaS systems, vector sizes and query volumes vary wildly:
-- 95% of tenants have $<10,000$ vectors and query 5 times/day.
-- 5% of enterprise "whale" tenants have $50,000,000$ vectors and query 200 times/second.
-
-#### The Noisy Neighbor Problem
-If a whale tenant triggers massive background batch insertions, HNSW graph construction consumes 100% of CPU cores on the shared node, causing query latencies for all smaller tenants on that node to spike from $5\text{ms}$ to $500\text{ms}$!
-
-#### Architectural Cures:
-1. **Tiered Sharding Strategy**: Small tenants share a dense multi-tenant pool. Whale tenants are automatically detected and partitioned onto dedicated physical worker nodes.
-2. **Per-Tenant Rate Limiting & CPU Cgroups**: Linux cgroups and application token-bucket rate limiters throttle indexing threads per tenant.
-3. **Partition Key Routing**: Directs queries for a specific tenant directly to the specific shard hosting that tenant, avoiding global cluster scatter-gather operations.
-
-### 5.6 Filter Optimization with Roaring Bitmaps
-
-To evaluate metadata conditions at microsecond speeds during HNSW graph hops, vector engines do not run SQL parsers; they use **Roaring Bitmaps**:
-
-```mermaid
-graph LR
-    Bitset["Roaring Bitmap: In-Memory Compressed Bit Array"]
-    
-    subgraph Operations["Microsecond Set Operations"]
-        A["Bitmap A (tenant = 'acme')"]
-        B["Bitmap B (created_year = 2026)"]
-        
-        A & B --> AND["AND Operation (Bitwise &)"]
-        AND --> Res["Result Bitmap: IDs matching both conditions!"]
-    end
-```
-
-- **Compression**: Roaring Bitmaps automatically adapt between dense bitsets, arrays of 16-bit integers, and run-length encoded (RLE) runs.
-- **Speed**: Evaluating whether vector ID #492,014 belongs to Tenant Acme requires a single bitwise shift and mask operation, executing in $<2\text{ nanoseconds}$!
-
-### 5.7 Enterprise Multi-Tenancy in Milvus & Weaviate
-
-#### A. Milvus Partition Keys
-Milvus (2.2.9 and later) provides native `partition_key` support. When a field is designated as the partition key, Milvus automatically computes a hash and routes vectors directly to dedicated physical partitions:
+With a field marked `is_partition_key=True`, Milvus hashes its value to one of the collection's partitions. A filter on that field lets the search skip every other partition:
 
 ```python
 from pymilvus import DataType, MilvusClient
 
 client = MilvusClient("http://localhost:19530")
 
-# Schema with tenant_id as the partition key
 schema = MilvusClient.create_schema(auto_id=True)
 schema.add_field("id", DataType.INT64, is_primary=True)
 schema.add_field("tenant_id", DataType.VARCHAR, max_length=64, is_partition_key=True)
@@ -1984,22 +2441,25 @@ index_params.add_index(field_name="embedding", index_type="HNSW", metric_type="C
                        params={"M": 16, "efConstruction": 128})
 client.create_collection("tenant_documents", schema=schema, index_params=index_params)
 
-# The partition-key filter routes the search to the partitions that hold tenant_acme
 res = client.search(
     "tenant_documents",
     data=[[0.05] * 1536],
     anns_field="embedding",
-    filter='tenant_id == "tenant_acme"',
+    filter='tenant_id == "tenant_acme"',     # routes to the partition that holds tenant_acme
     limit=5,
     search_params={"params": {"ef": 64}},
 )
 ```
 
-#### B. Weaviate Tenant Activity States (Active, Inactive, Offloaded)
-Weaviate allows collections to declare `multi_tenancy_config(enabled=True)`. Each tenant's index can dynamically transition between:
+Many tenants hash into a fixed number of partitions, so the tenant filter is still needed inside the partition.
+
+#### B. Weaviate tenants and activity states
+
+Weaviate's native multi-tenancy gives each tenant its own shard inside a collection. Each tenant moves between states:
+
 - **`ACTIVE`** (formerly `HOT`): loaded and queryable.
-- **`INACTIVE`** (formerly `COLD`): kept on local disk, not loaded, uses no query memory.
-- **`OFFLOADED`**: moved to cloud object storage through the offload module, freeing local disk for dormant accounts.
+- **`INACTIVE`** (formerly `COLD`): on local disk, not loaded, no query memory used.
+- **`OFFLOADED`**: moved to object storage by the offload module, freeing local disk.
 
 ```python
 import weaviate
@@ -2007,61 +2467,250 @@ import weaviate.classes.config as wvc
 from weaviate.classes.tenants import Tenant, TenantActivityStatus
 
 client = weaviate.connect_to_local()
-
-# Enable native multi-tenancy on collection
 client.collections.create(
     name="SaaSKnowledge",
     multi_tenancy_config=wvc.Configure.multi_tenancy(enabled=True),
-    properties=[wvc.Property(name="content", data_type=wvc.DataType.TEXT)]
+    properties=[wvc.Property(name="content", data_type=wvc.DataType.TEXT)],
 )
-
-# Manage tenant lifecycle dynamically
 col = client.collections.get("SaaSKnowledge")
 col.tenants.create([
     Tenant(name="active_client_1", activity_status=TenantActivityStatus.ACTIVE),
-    Tenant(name="dormant_client_9", activity_status=TenantActivityStatus.INACTIVE)
+    Tenant(name="dormant_client_9", activity_status=TenantActivityStatus.INACTIVE),
 ])
+acme = col.with_tenant("active_client_1")      # every read and write is scoped to one tenant
 client.close()
 ```
 
-### 5.8 Custom Hybrid Ranker: Reciprocal Rank Fusion (RRF) & Cross-Encoder
+```mermaid
+stateDiagram-v2
+    [*] --> ACTIVE: tenant created
+    ACTIVE --> INACTIVE: idle for N days
+    INACTIVE --> ACTIVE: user logs in
+    INACTIVE --> OFFLOADED: idle for months
+    OFFLOADED --> ACTIVE: reactivate, data restored from object storage
+    ACTIVE --> [*]: tenant deleted
+```
 
-In high-accuracy enterprise RAG systems, fusing dense semantic candidates with sparse lexical candidates using **Reciprocal Rank Fusion (RRF)**, followed by a **Cross-Encoder Reranker**, achieves peak Recall@5:
+### 5.9 Dynamic Tenant Rebalancing & Mitigating "Noisy Neighbors"
+
+Tenant sizes in B2B products are heavily skewed: most tenants hold a few thousand vectors and query a few times a day, while a handful hold tens of millions and query constantly.
+
+#### The noisy neighbour problem
+
+When a large tenant bulk-loads data, segment merges and HNSW builds can take most of a node's CPU and disk bandwidth, and query latency for every small tenant on that node rises with it.
+
+```mermaid
+flowchart LR
+    Router["Tenant router"] -->|"small tenants"| Shared["Shared pool: one collection, tenant filter"]
+    Router -->|"whale tenants"| Dedicated["Dedicated shard or collection per whale"]
+    Monitor["Size and QPS monitor"] -->|"tenant crosses threshold"| Move["Migrate tenant: copy, dual-write, switch route"]
+    Move --> Dedicated
+```
+
+#### Remedies
+
+1. **Tiered placement**: keep small tenants in a shared pool and move a tenant to its own shard or collection once it crosses a size or QPS threshold. In Qdrant this is custom sharding with a shard key per large tenant (distributed mode); in Milvus, a dedicated collection or database.
+2. **Ingestion throttling**: rate-limit bulk writes per tenant and cap optimizer threads (`max_indexing_threads`, `max_optimization_threads`) so indexing cannot starve queries.
+3. **Routing by partition key**: send a tenant's queries only to the shard that holds it (Stage 6.2), so one tenant's traffic does not fan out to every node.
+4. **Per-tenant quotas**: limit vectors and QPS per plan, enforced in the API layer before the database.
+
+### 5.10 Hybrid Search: Fusing Vector Proximity with Inverted Text Indexes
+
+Dense embeddings capture meaning but blur exact tokens: product codes, error numbers, CVE ids, names. Lexical retrieval (BM25 or learned sparse vectors such as SPLADE) matches those tokens exactly but misses paraphrases. Hybrid search runs both and fuses the ranked lists.
+
+```mermaid
+flowchart LR
+    Q["User query"] --> E["Dense encoder"]
+    Q --> T["Tokenizer / sparse encoder"]
+    E --> D["Dense ANN: top 25"]
+    T --> S["Inverted index or sparse vectors: top 25"]
+    D --> F["Fusion: RRF or score-based"]
+    S --> F
+    F --> R["Optional cross-encoder rerank (M2)"]
+    R --> Out["Top k"]
+```
+
+#### BM25 in the starter
+
+[`src/learn_vector_databases/hybrid.py`](src/learn_vector_databases/hybrid.py) has a small inverted index with Okapi BM25:
+
+$$\text{score}(q, d) = \sum_{t \in q} \text{idf}(t) \cdot \frac{tf(t,d) \cdot (k_1 + 1)}{tf(t,d) + k_1 \cdot (1 - b + b \cdot |d| / \text{avgdl})}, \quad \text{idf}(t) = \ln\left(1 + \frac{N - n_t + 0.5}{n_t + 0.5}\right)$$
 
 ```python
-from typing import List, Dict, Any
+from src.learn_vector_databases.hybrid import BM25Index, tokenize
 
-def reciprocal_rank_fusion(
-    dense_results: List[Dict[str, Any]], 
-    sparse_results: List[Dict[str, Any]], 
-    k: int = 60
-) -> List[Dict[str, Any]]:
-    '''
-    Fuses two ranked lists using Reciprocal Rank Fusion:
-    RRF_score(d) = sum(1 / (k + rank_i(d)))
-    '''
-    scores: Dict[str, float] = {}
-    doc_lookup: Dict[str, Dict[str, Any]] = {}
+print(tokenize("Patch CVE-2024-38077 now, v1.2.3!"))   # ['patch', 'cve-2024-38077', 'now', 'v1.2.3']
 
-    for rank, doc in enumerate(dense_results):
-        doc_id = doc["id"]
-        doc_lookup[doc_id] = doc
-        scores[doc_id] = scores.get(doc_id, 0.0) + (1.0 / (k + rank + 1))
-
-    for rank, doc in enumerate(sparse_results):
-        doc_id = doc["id"]
-        doc_lookup[doc_id] = doc
-        scores[doc_id] = scores.get(doc_id, 0.0) + (1.0 / (k + rank + 1))
-
-    # Sort documents by accumulated RRF score descending
-    sorted_doc_ids = sorted(scores.keys(), key=lambda did: scores[did], reverse=True)
-    fused_results = []
-    for doc_id in sorted_doc_ids:
-        doc = doc_lookup[doc_id].copy()
-        doc["rrf_score"] = scores[doc_id]
-        fused_results.append(doc)
-    return fused_results
+bm25 = BM25Index(k1=1.2, b=0.75)
+bm25.add("kb1", "Patch for CVE-2024-38077 remote desktop licensing buffer overflow")
+bm25.add("kb5", "Heap overflow mitigations in Windows services explained")
+print(bm25.search("CVE-2024-38077 overflow"))           # kb1 first: it has the rare identifier
 ```
+
+| Parameter | Effect | Typical value |
+| --- | --- | --- |
+| `k1` | How fast repeated terms stop adding score (term-frequency saturation) | 1.2-2.0 |
+| `b` | How strongly long documents are penalised | 0.75 |
+| `idf` | Rare terms weigh more than common ones | computed from document frequencies |
+
+The tokenizer matters as much as the formula: the starter keeps `cve-2024-38077` as one token, while PostgreSQL's default parser splits it (5.12).
+
+#### Hybrid search in Qdrant
+
+Qdrant stores sparse vectors next to dense ones. With `"modifier": "idf"` on a sparse vector, the server applies IDF at query time, so the client only sends term frequencies (from a BM25-style tokenizer such as FastEmbed's `Qdrant/bm25` model). Tested against Qdrant 1.20:
+
+```bash
+curl -s -X PUT http://localhost:6333/collections/kb -H 'Content-Type: application/json' -d '{
+  "vectors": { "dense": { "size": 4, "distance": "Cosine" } },
+  "sparse_vectors": { "bm25": { "modifier": "idf" } }
+}'
+
+curl -s -X POST http://localhost:6333/collections/kb/points/query -H 'Content-Type: application/json' -d '{
+  "prefetch": [
+    { "query": [0.9, 0.4, 0, 0], "using": "dense", "limit": 20 },
+    { "query": { "indices": [101, 202], "values": [1.0, 1.0] }, "using": "bm25", "limit": 20 }
+  ],
+  "query": { "fusion": "rrf" },
+  "limit": 3
+}'
+```
+
+The same request from Python:
+
+```python
+from qdrant_client import QdrantClient, models
+
+client = QdrantClient(url="http://localhost:6333")
+results = client.query_points(
+    collection_name="kb",
+    prefetch=[
+        models.Prefetch(query=[0.9, 0.4, 0.0, 0.0], using="dense", limit=20),
+        models.Prefetch(query=models.SparseVector(indices=[101, 202], values=[1.0, 1.0]), using="bm25", limit=20),
+    ],
+    query=models.FusionQuery(fusion=models.Fusion.RRF),
+    limit=3,
+)
+```
+
+Milvus 2.5+ can compute BM25 sparse vectors on the server from a text field (a `BM25` function in the schema), and Weaviate's `hybrid` query combines its own BM25 index with the vector index through an `alpha` weight.
+
+### 5.11 Fusion Methods: RRF, Relative Score Fusion and DBSF
+
+Dense and lexical scores live on unrelated scales (cosine 0-1, BM25 unbounded), so they cannot simply be added. Three fusion methods are in common use, all in [`hybrid.py`](src/learn_vector_databases/hybrid.py):
+
+```python
+def rrf(rankings, k=60, limit=10):
+    """score(d) = sum over lists of 1 / (k + rank), rank starting at 1. Scores are ignored."""
+    fused = {}
+    for ranking in rankings:
+        for rank, (doc_id, _score) in enumerate(ranking, start=1):
+            fused[doc_id] = fused.get(doc_id, 0.0) + 1.0 / (k + rank)
+    return sorted(fused.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+```
+
+`python -m src.learn_vector_databases.hybrid` fuses a BM25 list and a dense list for the query "CVE-2024-38077 overflow":
+
+```text
+BM25:       [('kb1', 2.285), ('kb5', 0.931)]
+dense:      [('kb2', 0.83), ('kb5', 0.8), ('kb1', 0.78), ('kb4', 0.61), ('kb3', 0.22)]
+RRF:        [('kb1', 0.0323), ('kb5', 0.0323), ('kb2', 0.0164), ('kb4', 0.0156), ('kb3', 0.0154)]
+RSF a=0.5:  [('kb1', 0.959), ('kb2', 0.5), ('kb5', 0.475), ('kb4', 0.32), ('kb3', 0.0)]
+DBSF:       [('kb1', 1.263), ('kb5', 0.945), ('kb2', 0.633), ('kb4', 0.472), ('kb3', 0.186)]
+```
+
+`kb1`, the only document with the exact CVE id, is third on dense alone and first after any fusion. Under RRF it ties `kb5` to four decimals (ranks 3+1 against 2+2), which shows RRF's character: it rewards documents that both retrievers rank well and ignores how much better one score was.
+
+| Method | Formula | Strength | Weakness | Engines |
+| --- | --- | --- | --- | --- |
+| RRF | $\sum 1 / (k + \text{rank})$, $k$ usually 60 | No score calibration needed; robust | Discards score gaps; a confident lexical hit counts like a weak one | Qdrant `fusion: rrf`, Elasticsearch `rrf` retriever, Milvus `RRFRanker`, Weaviate `rankedFusion` |
+| Relative score fusion | min-max normalise each list, $\alpha \cdot \text{dense} + (1-\alpha) \cdot \text{lexical}$ | Keeps score gaps; one tunable weight | Sensitive to outliers and list length | Weaviate `relativeScoreFusion` (its default), Milvus `WeightedRanker` |
+| DBSF | normalise each list with mean $\pm 3\sigma$, clip to 0-1, sum | Less sensitive to a single extreme score than min-max | Needs enough results per list for stable statistics | Qdrant `fusion: dbsf` |
+
+Newer Qdrant releases also accept a parameterised form, `"query": { "rrf": { "k": 60 } }`. Tune fusion on judged queries (M1), not on intuition: the best `alpha` or `k` differs between a code-search corpus and a support-article corpus.
+
+### 5.12 Hybrid Search in SQL with pgvector and `tsvector`
+
+PostgreSQL can do both halves in one statement: a `tsvector` column with a GIN index for the lexical side and an HNSW index for the vector side, fused with RRF in SQL. From [`sql/05_hybrid.sql`](sql/05_hybrid.sql):
+
+```sql
+WITH lexical AS (
+    SELECT id, row_number() OVER (ORDER BY ts_rank_cd(body_tsv, q) DESC, id) AS r
+    FROM kb, websearch_to_tsquery('english', 'CVE-2024-38077 or overflow') AS q
+    WHERE body_tsv @@ q
+    ORDER BY r LIMIT 20
+),
+semantic AS (
+    SELECT id, row_number() OVER (ORDER BY embedding <=> '[0.9, 0.4, 0.0, 0.0]', id) AS r
+    FROM kb
+    ORDER BY r LIMIT 20
+)
+SELECT id,
+       coalesce(1.0 / (60 + l.r), 0) + coalesce(1.0 / (60 + s.r), 0) AS rrf,
+       l.r AS lexical_rank, s.r AS semantic_rank
+FROM lexical l
+FULL OUTER JOIN semantic s USING (id)
+ORDER BY rrf DESC, id;
+```
+
+```text
+ id |   rrf   | lexical_rank | semantic_rank
+----+---------+--------------+---------------
+  4 | 0.03252 |            2 |             1
+  1 | 0.03227 |            1 |             3
+  2 | 0.01613 |              |             2
+  3 | 0.01563 |              |             4
+  5 | 0.01538 |              |             5
+```
+
+| Clause | Role | What happens at runtime |
+| --- | --- | --- |
+| `body_tsv ... GENERATED ALWAYS AS (to_tsvector(...)) STORED` | Lexical column | Kept in sync on every insert and update; indexed with GIN. |
+| `websearch_to_tsquery('english', '... or ...')` | Query parsing | Turns user text into a `tsquery`; `or` becomes `\|`, quoted phrases become `<->`. |
+| `row_number() OVER (ORDER BY ...)` | Ranks | RRF needs ranks, not scores. |
+| `FULL OUTER JOIN ... USING (id)` | Union of both lists | A row found by only one side keeps its single contribution. |
+| `coalesce(1.0 / (60 + r), 0)` | RRF term | Missing ranks contribute 0. |
+
+The script ends with a check worth running on your own data:
+
+```text
+            tokens            |             query
+------------------------------+--------------------------------
+ '-2024':2 '-38077':3 'cve':1 | 'cve' <-> '-2024' <-> '-38077'
+```
+
+PostgreSQL's default parser splits `CVE-2024-38077` into `cve` and two signed integers, so a plain AND query for "CVE-2024-38077 overflow" matches nothing in this table. Identifiers, SKUs and error codes often need a custom text search configuration, a separate exact-match column, or a sparse encoder that keeps them whole.
+
+### 5.13 Pitfalls
+
+| Pitfall | Symptom | Fix |
+| --- | --- | --- |
+| Post-filtering a selective filter | Fewer than `k` results, or none; recall 0.05 at a 2% filter (5.3) | Use filter-aware search, iterative scans (pgvector) or pre-filtering for small match sets. |
+| Filtering on an unindexed payload field | Filtered queries 10-100x slower than unfiltered ones | Create a payload index (Qdrant `PUT /collections/{c}/index`) or a B-tree / GIN index for every filter field. |
+| pgvector filtered query without iterative scans | `LIMIT 10` returns 1 row (`iterative_scan=off returned 1 of 10 rows`) | `SET hnsw.iterative_scan = relaxed_order` and size `hnsw.max_scan_tuples`. |
+| `relaxed_order` results used as if sorted | Rank 3 has a smaller distance than rank 2 | Re-sort in an outer query (`sql/04_filtering.sql`) or use `strict_order`. |
+| A query path that forgets the tenant filter | Data from another tenant appears in results | Enforce the filter in one repository function; with Qdrant `m: 0`, unfiltered queries degrade to scans, which shows up in monitoring. |
+| Collection per tenant at thousands of tenants | Node RAM and file handles climb with tenant count; slow startup | Shared collection with a tenant key, or tiered placement (5.9). |
+| Adding BM25 and cosine scores directly | Lexical scores (5-20) swamp cosine (0-1), or the reverse | Use RRF, or normalise per list (relative score fusion, DBSF). |
+| Default text tokenizer on identifiers | Exact codes never match lexically (`'cve' <-> '-2024' <-> '-38077'`) | Inspect `to_tsvector` output; add a keyword column or custom configuration. |
+| Sparse vector indices from two different vocabularies | Hybrid results look random after a tokenizer upgrade | Version the sparse encoder with the collection, like an embedding model. |
+
+### 5.14 Best Practices
+
+- **Index every field you filter on**: the planner needs cardinality estimates and the graph walk needs cheap membership tests.
+- **Make the tenant filter impossible to forget**: build it in a single repository function and test that unfiltered calls fail.
+- **Measure filtered recall, not just unfiltered recall**: benchmark at the selectivities your real filters have (M1).
+- **Match the isolation pattern to the tenant size distribution**: shared for the long tail, dedicated for the few large tenants.
+- **Start hybrid with RRF**: it needs no score calibration; move to a weighted method only with judged queries showing a gain.
+- **Retrieve more than you return**: prefetch 20-100 candidates per retriever, fuse, then cut to `k`, so fusion has material to work with.
+- **Keep lexical and dense indexes in the same write path**: a document visible to one retriever and not the other produces confusing results.
+
+### 5.15 Hands-on Exercise
+
+1. Run `python -m src.learn_vector_databases.filtering`, then call `selectivity_report(ef_search=200)`. **Expected:** post-filtering now costs 505 distance computations at every selectivity (2.6x more) and reaches recall 1.0 at 10%, but only 0.316 at 2% and 0.089 at 0.5%. The planner's pre-filter rows are unchanged; its in-graph row at 50% rises from 214 to 934 calls, the price of a wider beam.
+2. In `sql/04_filtering.sql`, rerun the tenant 37 query with `hnsw.iterative_scan = strict_order` and compare the order with `relaxed_order`. **Expected:** the same 10 ids; `strict_order` returns them already sorted by distance.
+3. Add a third retriever to the hybrid demo: a "title match" list `[("kb4", 1.0)]`. Fuse with `rrf([dense, sparse, title])`. **Expected:** `kb4` moves from fourth to third (0.0320, just behind `kb1` and `kb5`) because it now appears in two lists; this is how RRF rewards agreement between retrievers.
+
+Solutions: [`src/learn_vector_databases/filtering.py`](src/learn_vector_databases/filtering.py), [`src/learn_vector_databases/hybrid.py`](src/learn_vector_databases/hybrid.py), [`tests/test_stages_4_6.py`](tests/test_stages_4_6.py), [`sql/04_filtering.sql`](sql/04_filtering.sql), [`sql/05_hybrid.sql`](sql/05_hybrid.sql).
 
 [Back to top ⤴️](#-table-of-contents)
 
@@ -2069,34 +2718,32 @@ def reciprocal_rank_fusion(
 
 ## 6. Stage 6: Distributed Scaling & Production Operations
 
-One machine eventually runs out of RAM, CPU or write throughput. This stage covers how vector databases shard and replicate, how their write path stays fast, and the operational routines (snapshots, alias swaps, ingestion pipelines, kernel tuning) that keep them healthy.
+One machine eventually runs out of RAM, CPU or write throughput. This stage covers how vector databases shard and replicate, how their write path stays fast, and the routines (bulk loading, snapshots, alias swaps, monitoring, capacity planning) that keep them healthy. Every mechanism has a small runnable model in the starter: [`cluster.py`](src/learn_vector_databases/cluster.py) for routing and quorums, [`segments.py`](src/learn_vector_databases/segments.py) for the write path, and [`sql/06_operations.sql`](sql/06_operations.sql) for pgvector operations.
 
 ### 6.1 Distributed Topologies: Coordinators, Shard Replicas & Raft Consensus
 
-When scaling past hundreds of millions of vectors, a single machine's RAM and CPU core capacity is exhausted. Distributed vector databases (such as **Qdrant Distributed**, **Milvus Distributed**, and **Pinecone**) adopt clustered architectures:
+Past a few hundred million vectors, a single node's RAM and CPU are exhausted. Distributed vector databases (Qdrant in distributed mode, Milvus, Weaviate, Pinecone) shard collections across nodes and replicate each shard:
 
 ```mermaid
-graph TD
-    Client["Client Traffic (gRPC / REST)"] --> LoadBalancer["Layer 4/7 Load Balancer"]
-    
-    subgraph Cluster["Distributed Vector Cluster"]
-        LoadBalancer --> Coord1["Coordinator Node 1"]
-        LoadBalancer --> Coord2["Coordinator Node 2"]
+flowchart TD
+    Client["Client traffic: gRPC / REST"] --> LB["Load balancer"]
 
-        Raft["Raft Consensus Engine (Cluster State, Schema, Shard Map)"]
-        Coord1 <===> Raft
-        Coord2 <===> Raft
+    subgraph Cluster["Distributed vector cluster"]
+        LB --> Coord1["Node 1 (receives the request)"]
+        LB --> Coord2["Node 2"]
 
-        subgraph Shard1["Shard 1 (Vectors 0 - 33M)"]
-            S1_Primary["Primary Replica (Worker A)"] <--> S1_Replica["Sync Replica (Worker B)"]
+        Raft["Raft: collection config, shard map, membership"]
+        Coord1 <--> Raft
+        Coord2 <--> Raft
+
+        subgraph Shard1["Shard 1"]
+            S1a["Replica on node A"] <--> S1b["Replica on node B"]
         end
-
-        subgraph Shard2["Shard 2 (Vectors 33M - 66M)"]
-            S2_Primary["Primary Replica (Worker C)"] <--> S2_Replica["Sync Replica (Worker D)"]
+        subgraph Shard2["Shard 2"]
+            S2a["Replica on node C"] <--> S2b["Replica on node D"]
         end
-
-        subgraph Shard3["Shard 3 (Vectors 66M - 100M)"]
-            S3_Primary["Primary Replica (Worker E)"] <--> S3_Replica["Sync Replica (Worker F)"]
+        subgraph Shard3["Shard 3"]
+            S3a["Replica on node E"] <--> S3b["Replica on node F"]
         end
 
         Coord1 --> Shard1
@@ -2105,120 +2752,463 @@ graph TD
     end
 ```
 
-#### How Clustered Vector Search Works:
-1. **Scatter-Gather Execution**: The client sends a query to any Coordinator Node.
-2. The Coordinator hashes the filter / partition key to determine target shards. If unpartitioned, it **scatters** the query vector in parallel to all active shard primaries.
-3. Each shard independently traverses its local HNSW index to retrieve its local Top-$K$ candidates.
-4. Shards return their candidate lists to the Coordinator, which **gathers**, deduplicates, sorts by distance, and returns the global Top-$K$ result set to the client.
+#### How clustered vector search works
 
-### 6.2 High-Throughput Write Pipelines: WAL, Segment Immutability & Compaction
+1. **Scatter**: the node that receives the query looks up the shard map. Without a shard key it sends the query to one replica of every shard in parallel.
+2. **Local search**: each shard runs its own HNSW search and returns its local top-k.
+3. **Gather**: the receiving node merges the lists by distance and returns the global top-k.
 
-Inserting vectors into an active HNSW graph requires updating hundreds of graph pointers, causing lock contention and high latency.
+Raft (or another consensus protocol) is used for **metadata**: which collections exist, their settings and where each shard lives. Point data is usually replicated by the engine's own replication protocol, not through Raft, because pushing every vector through a consensus log would limit write throughput. Qdrant and Weaviate (for schema since 1.25) work this way; Milvus keeps metadata in etcd and data in its WAL and object storage.
 
-Modern vector engines adopt **LSM-Tree-inspired Segmented Storage**:
+### 6.2 Sharding: Hash Routing, Consistent Hashing and Shard Keys
 
-```mermaid
-flowchart TD
-    Insert["Batch Insert: 10,000 Vectors"] --> WAL["1. Append to Write-Ahead Log (WAL) on NVMe (Guarantees Durability)"]
-    WAL --> MemSegment["2. Write to In-Memory Volatile Buffer Segment (Flat Index, Searchable)"]
+Placement is a function from a key (the point id or a tenant id) to a shard. [`cluster.py`](src/learn_vector_databases/cluster.py) compares the options:
 
-    MemSegment --> Condition{"Is MemSegment Full? (e.g. >100,000 vectors)"}
-    Condition -- Yes --> Freeze["3. Freeze Segment: Mark as Read-Only Immutable"]
-    
-    Freeze --> BuildWorker["4. Background Index Worker: Builds HNSW Graph / Quantization"]
-    BuildWorker --> DiskSegment["5. Flush Immutable Segment to NVMe Disk (MMAP)"]
-    
-    DiskSegment --> Compaction{"Background Compactor: Merge multiple small segments into 1 large segment"}
+```python
+from src.learn_vector_databases.cluster import ConsistentHashRing, moved_fraction, shard_for
+
+keys = [f"doc-{i}" for i in range(10_000)]
+before = {k: shard_for(k, 4) for k in keys}
+after = {k: shard_for(k, 5) for k in keys}
+print(f"modulo 4 -> 5 shards moves {moved_fraction(keys, before, after):.0%} of keys")
+
+ring = ConsistentHashRing([f"node{i}" for i in range(4)], vnodes=64)
+before = {k: ring.node_for(k) for k in keys}
+ring.add_node("node4")
+after = {k: ring.node_for(k) for k in keys}
+print(f"consistent hashing 4 -> 5 nodes moves {moved_fraction(keys, before, after):.0%} of keys")
 ```
 
-- **Zero Write Blocking**: Real-time inserts append to the in-memory buffer segment in microseconds without blocking active queries on immutable segments.
-- **Background Graph Building**: Heavy HNSW graph edge updates run asynchronously on background worker threads.
-- **Segment Compaction**: As vectors are deleted or updated, background garbage collectors vacuum obsolete points and merge fragmented segments into compact, optimized HNSW graphs.
-
-### 6.3 Hardware Acceleration: SIMD, AVX-512, and ARM Neon Vectorization
-
-Computing dot products and Euclidean distances across thousands of 1536-dimensional vectors is the primary CPU bottleneck of vector databases.
-
-Modern vector engines use **SIMD (Single Instruction, Multiple Data)** hardware vector registers:
-
-```mermaid
-graph TD
-    subgraph Scalar["Scalar CPU: 1 Operation Per Clock Cycle"]
-        S1["Multiply a[0] * b[0]"] --> S2["Multiply a[1] * b[1]"] --> S3["Multiply a[2] * b[2]"]
-    end
-
-    subgraph SIMD["AVX-512 SIMD: 16 Operations in a SINGLE Clock Cycle!"]
-        V512["512-bit Vector Register (16 Float32 Numbers Loaded Simultaneously)"]
-        V512 --> FMA["_mm512_fmadd_ps: 16 Fused Multiply-Adds Executed in Parallel!"]
-    end
+```text
+modulo 4 -> 5 shards moves 80% of keys
+consistent hashing 4 -> 5 nodes moves 18% of keys
 ```
-
-#### Hardware Instruction Sets Supported:
-- **x86_64 Intel/AMD**: AVX-2 (256-bit: 8 floats/cycle), AVX-512 (512-bit: 16 floats/cycle), and AVX-512 VNNI (INT8 quantization acceleration).
-- **Apple Silicon / AWS Graviton (ARM64)**: ARM Neon (128-bit: 4 floats/cycle) and SVE (Scalable Vector Extensions).
-
-Hand-vectorised distance kernels typically run several times faster than scalar code; the exact gain depends on dimension, data type and whether the data is already in cache.
-
-### 6.4 Snapshot Backups, Recovery & Zero-Downtime Index Rebuilding
-
-#### 1. Consistent Point-in-Time Snapshots
-Vector databases create snapshots without pausing search queries by freezing active segment files and leveraging filesystem copy-on-write (COW) hard links:
-
-```bash
-# Create consistent cluster snapshot via Qdrant REST API
-curl -X POST "http://localhost:6333/collections/enterprise_docs/snapshots"
-```
-
-#### 2. Zero-Downtime Index Rebuilding (Blue-Green Collections)
-When upgrading an embedding model ($D=768 \rightarrow D=1536$) or altering HNSW hyperparameters ($M=16 \rightarrow M=32$):
-1. Create a shadow collection: `enterprise_docs_v2`.
-2. Ingest and build the new HNSW index in the background without affecting production queries.
-3. Atomic Collection Alias Swap: Switch client traffic instantly with zero downtime:
-   ```bash
-   curl -X POST "http://localhost:6333/collections/aliases" \
-     -H "Content-Type: application/json" \
-     -d '{
-       "actions": [
-         { "change_alias": { "alias_name": "production_docs", "collection_name": "enterprise_docs_v2" } }
-       ]
-     }'
-   ```
-
-### 6.5 High-Throughput Stream Ingestion with Apache Kafka
-
-Inserting vectors point-by-point over individual HTTP REST calls degrades ingestion throughput. An enterprise streaming pipeline buffers and micro-batches vectors:
 
 ```mermaid
 flowchart LR
-    IngestWorkers["Embedding Workers (Document Parsing & GPU Embeddings)"] --> KafkaTopic["Apache Kafka / AWS Kinesis (Buffered Vector Stream)"]
-    KafkaTopic --> Consumer["Vector Ingestion Microservice"]
-    Consumer --> MicroBatch["Micro-Batch: 2,000 Points"]
-    MicroBatch --> VDB["Bulk Batch Upsert into Vector DB (gRPC)"]
+    K["key: tenant_id or point id"] --> H["blake2b hash, 64-bit"]
+    H --> Mod{"Routing scheme"}
+    Mod -- "modulo N" --> S["shard = hash mod N; resharding moves most keys"]
+    Mod -- "ring with virtual nodes" --> R["next node clockwise; adding a node moves about 1/N"]
+    Mod -- "custom shard key" --> C["explicit shard per key value; queries name the shard"]
 ```
 
-- **Backpressure Protection**: If the vector database is performing segment compaction, Kafka absorbs ingestion spikes without dropping data or overwhelming database workers.
-- **Batch Size Optimization**: Micro-batches of $1,000$ to $5,000$ vectors maximize disk IOPS and network throughput.
+| Line / API | Role | What happens at runtime |
+| --- | --- | --- |
+| `stable_hash` | Deterministic hash | blake2b gives the same value in every process. Python's `hash()` is salted per process and would scatter data differently on each restart. |
+| `shard_for(key, n)` | Modulo routing | Cheap, uniform, but tied to `n`. |
+| `ConsistentHashRing(vnodes=64)` | Ring routing | 64 positions per node smooth the load; a new node takes over arcs from all others. |
+| `ShardedCollection.search(..., shard_key_value=...)` | Targeted query | With a shard key, one shard is searched instead of all of them (`touched == 1` in the tests). |
 
-### 6.6 Linux OS Page Cache Tuning for On-Disk Vector Storage
-
-When running on-disk vector databases using `mmap()` (like Qdrant or Milvus), Linux kernel virtual memory settings directly impact query latency:
+Engines expose the same choices. Qdrant hashes point ids over a fixed `shard_number` set at creation, and moves whole shards between nodes when the cluster grows, so it pays to create more shards than nodes up front. Its custom sharding (`"sharding_method": "custom"`, distributed mode only) lets a large tenant get its own shard key. Milvus routes by primary key hash into a fixed number of shards per collection and spreads segments across query nodes, so adding query nodes rebalances segments rather than rehashing keys.
 
 ```bash
-# Production Linux sysctl tuning for Vector Databases (/etc/sysctl.conf)
+# Qdrant: 6 shards on a 3-node cluster leaves room to rebalance onto 6 nodes later
+curl -s -X PUT http://localhost:6333/collections/docs_v1 -H 'Content-Type: application/json' -d '{
+  "vectors": { "size": 768, "distance": "Cosine" },
+  "shard_number": 6,
+  "replication_factor": 2,
+  "write_consistency_factor": 1
+}'
+curl -s http://localhost:6333/collections/docs_v1/cluster     # local and remote shards, their state, transfers
+```
 
-# 1. Reduce aggressive swapping; keep vector memory in RAM
+Scatter-gather has a cost that grows with shard count: every query does `shards x ef_search` work and the slowest shard sets the latency. Each shard must also return its own top-k (not top-k divided by shards), because the global winners can all sit on one shard.
+
+### 6.3 Replication and Consistency: Quorums in Practice
+
+With N replicas, a write acknowledged by W of them and a read that asks R of them is guaranteed to see that write only when the two sets overlap, that is when $R + W > N$. `ReplicatedValue` in the starter models this:
+
+```python
+from src.learn_vector_databases.cluster import ReplicatedValue, overlapping
+
+value = ReplicatedValue(n=3)
+value.write("v1", w=3)
+value.write("v2", w=1)                       # acknowledged by one replica only
+print(value.read(r=1, start=2), overlapping(3, 1, 1))   # v1 False  -> stale read
+print(value.read(r=3, start=2), overlapping(3, 1, 3))   # v2 True   -> sees the latest write
+```
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as Replica A
+    participant B as Replica B
+    participant D as Replica C
+    C->>A: write v2 (W = 1)
+    A-->>C: ack
+    Note over B,D: still hold v1 until async replication catches up
+    C->>D: read (R = 1)
+    D-->>C: v1, stale
+    C->>A: read (R = 3)
+    C->>B: read
+    C->>D: read
+    A-->>C: v2 (newest version wins)
+```
+
+| Engine | Write setting | Read setting | Default behaviour |
+| --- | --- | --- | --- |
+| Qdrant | `write_consistency_factor` (replicas that must confirm); `ordering` = `weak` / `medium` / `strong` per update | `?consistency=` an integer, `majority`, `quorum` or `all` | Factor 1, reads from one replica |
+| Weaviate | Consistency level `ONE` / `QUORUM` / `ALL` per request | Same levels | `QUORUM`, with read repair |
+| Milvus | Writes go through the WAL | `consistency_level` per query (4.8) | `Bounded` |
+| pgvector | `synchronous_commit` and `synchronous_standby_names` | Read from the primary, or from replicas that may lag | Async replicas |
+
+Vector search usually tolerates slightly stale reads: a document that appears a second late rarely matters. Reads that follow the user's own write (upload a file, then search it) do matter; use read-your-writes for that path only (`consistency=majority` in Qdrant, `Session` in Milvus, the primary in PostgreSQL).
+
+### 6.4 High-Throughput Write Pipelines: WAL, Segment Immutability & Compaction
+
+Inserting one vector into a live HNSW graph updates dozens of neighbour lists and contends with concurrent searches. Vector engines borrow the log-structured design of LSM trees and Lucene instead:
+
+```mermaid
+flowchart TD
+    Insert["Batch upsert"] --> WAL["1. Append to the WAL: durability point"]
+    WAL --> Grow["2. Apply to a growing segment: small, searched exactly"]
+    Grow --> Full{"Growing segment over the threshold?"}
+    Full -- yes --> Seal["3. Seal: the segment becomes immutable"]
+    Seal --> Build["4. Background build: HNSW graph, quantized codes"]
+    Build --> Disk["5. Sealed segment on disk, mmap or RAM"]
+    Disk --> Compact{"Too many small segments or tombstones?"}
+    Compact -- yes --> Merge["6. Compaction: rebuild live points into one segment"]
+```
+
+- **Writes never wait for graph construction**: they are durable once in the WAL and searchable once applied to the growing segment.
+- **Graphs are built once per segment**, on background threads, from a fixed set of points, which is faster and gives better graphs than incremental inserts.
+- **Updates and deletes are tombstones** on sealed segments; the graph is left alone until compaction rebuilds it (Qdrant's `deleted_threshold`, default 0.2, triggers this vacuum).
+
+### 6.5 The Write Path in Code
+
+[`SegmentedCollection`](src/learn_vector_databases/segments.py) implements that pipeline in about 200 lines:
+
+```python
+import os, random, tempfile
+
+from src.learn_vector_databases.segments import SegmentedCollection
+from src.learn_vector_databases.vectordb import VectorItem, l2_normalize
+
+rng = random.Random(5)
+with tempfile.TemporaryDirectory() as tmp:
+    wal = os.path.join(tmp, "wal.jsonl")
+    col = SegmentedCollection(dimensions=16, seal_threshold=100, wal_path=wal)
+    for i in range(450):
+        col.upsert(VectorItem(f"p{i}", l2_normalize([rng.gauss(0, 1) for _ in range(16)])))
+    print(col.stats())
+    for i in range(0, 200, 2):
+        col.delete(f"p{i}")
+    print(col.stats())
+    print(col.compact(min_dead_ratio=0.3), col.stats())
+    print(SegmentedCollection.recover(wal, dimensions=16, seal_threshold=100).stats())
+```
+
+```text
+{'points': 450, 'growing': 50, 'sealed_segments': 4, 'tombstones': 0, 'wal_seq': 450}
+{'points': 350, 'growing': 50, 'sealed_segments': 4, 'tombstones': 100, 'wal_seq': 550}
+1 {'points': 350, 'growing': 50, 'sealed_segments': 3, 'tombstones': 0, 'wal_seq': 550}
+{'points': 350, 'growing': 50, 'sealed_segments': 4, 'tombstones': 100, 'wal_seq': 550}
+```
+
+| Line / API | Role | What happens at runtime |
+| --- | --- | --- |
+| `_log(record)` | WAL append | One JSON line per operation; with `fsync=True`, `os.fsync` makes it durable before the call returns. |
+| `upsert` | Write | Tombstones any previous version, adds to the growing segment, seals at `seal_threshold`. |
+| `seal()` | Freeze + build | Builds one HNSW index from the growing points; the location map now points at the sealed segment. |
+| `delete` | Tombstone | Adds the id to the segment's `deleted` set; the graph still contains the node and uses it for routing. |
+| `search` | Fan-out + merge | Exact search on the growing segment, filtered HNSW on each sealed one (tombstones rejected by `accept`), then a k-way merge. |
+| `compact(min_dead_ratio)` | Vacuum | Rebuilds the segments above the threshold from their live points; here two half-dead segments became one. |
+| `recover(wal_path)` | Crash recovery | Replays the log in order and stops at a torn final line, rebuilding the exact pre-crash state (tombstones included, since compaction was not logged). |
+
+Real engines add two things the model leaves out: they **truncate the WAL** after the data it covers is safely in flushed segments, and they **snapshot** segment files so recovery does not replay the whole history.
+
+### 6.6 High-Throughput Ingestion: Batching, Bulk Loads and Kafka
+
+Point-by-point HTTP upserts waste most of their time on round trips. A production ingestion path buffers and batches:
+
+```mermaid
+flowchart LR
+    Src["Source of truth: DB, object store"] --> CDC["CDC / outbox events"]
+    CDC --> Kafka["Kafka topic: document changes"]
+    Kafka --> Embed["Embedding workers (GPU), batched"]
+    Embed --> Out["Kafka topic: vectors"]
+    Out --> Sink["Ingestion service: micro-batches of 256-2,000 points"]
+    Sink --> VDB["Vector DB batch upsert (gRPC)"]
+    Sink -.->|"failures"| DLQ["Dead-letter topic"]
+```
+
+- **Backpressure**: when the database is compacting, the topic absorbs the backlog instead of the embedding workers failing.
+- **Idempotency**: key every point by a deterministic id derived from the document (for example a UUIDv5 of `tenant:doc_id:chunk`), so redelivered messages overwrite rather than duplicate.
+- **Ordering**: partition the topic by document id so an update never overtakes an older version of the same document.
+- **Batch size**: a few hundred to a few thousand points per request keeps both the network and the WAL efficient; measure, because the right size depends on dimensions and payload size.
+
+For an initial bulk load, building the graph while data streams in wastes work. In Qdrant, turn indexing off for the load and back on afterwards, so each segment's graph is built once:
+
+```bash
+# Before the load: no HNSW builds (indexing_threshold 0 disables indexing)
+curl -s -X PATCH http://localhost:6333/collections/docs_v1 -H 'Content-Type: application/json' \
+  -d '{"optimizers_config": {"indexing_threshold": 0}}'
+
+# ... upsert in parallel batches with wait=false ...
+
+# After the load: restore the default (10000 KB in current releases) and let the optimizer build graphs
+curl -s -X PATCH http://localhost:6333/collections/docs_v1 -H 'Content-Type: application/json' \
+  -d '{"optimizers_config": {"indexing_threshold": 10000}}'
+```
+
+In pgvector the equivalent is loading with `COPY` into a table without the HNSW index, then `CREATE INDEX` with a large `maintenance_work_mem` and parallel workers (6.9).
+
+### 6.7 Hardware Acceleration: SIMD, AVX-512, and ARM Neon Vectorization
+
+Distance computation dominates query CPU: a 1,536-dim float32 dot product is 1,536 multiply-adds, done thousands of times per query. SIMD registers do many of them per instruction:
+
+```mermaid
+flowchart TD
+    subgraph Scalar["Scalar: one multiply-add per instruction"]
+        S1["a0 * b0"] --> S2["a1 * b1"] --> S3["a2 * b2"]
+    end
+
+    subgraph SIMD["AVX-512: 16 float32 lanes per instruction"]
+        V512["512-bit register holds 16 floats of a and 16 of b"]
+        V512 --> FMA["_mm512_fmadd_ps: 16 fused multiply-adds at once"]
+    end
+```
+
+#### Instruction sets in use
+
+- **x86-64**: AVX2 (256-bit, 8 float32 lanes), AVX-512 (16 lanes) and AVX-512 VNNI for int8 dot products, which is why SQ8 can be faster than float32.
+- **ARM64 (Apple Silicon, AWS Graviton)**: Neon (128-bit, 4 float32 lanes) and SVE (scalable vector length).
+- **Bit operations**: `POPCNT` and AVX-512 `VPOPCNTDQ` make binary-quantized Hamming distance a few instructions per 512 bits.
+
+Engines detect the CPU at runtime and pick the widest kernel available. Two operational consequences: benchmark on the instance type you will run (an AVX-512 laptop result does not transfer to a Graviton node), and in containers make sure the image is not compiled for a lower baseline than the hardware supports. Hand-vectorised kernels typically run several times faster than scalar code; the gain depends on dimension, data type and whether the data is in cache.
+
+### 6.8 Linux OS Page Cache Tuning for On-Disk Vector Storage
+
+When vectors or graphs are memory-mapped (Qdrant `on_disk`, Milvus mmap, Lucene), the kernel's page cache is the vector cache, and its settings show up directly in p99 latency:
+
+```bash
+# /etc/sysctl.d/90-vector-db.conf, then: sudo sysctl --system
+
+# Prefer dropping page cache over swapping out the database's own heap.
 vm.swappiness = 1
 
-# 2. Control dirty memory writeback to prevent NVMe I/O lockups during background writes
+# Start background writeback earlier so flushes do not stall queries.
 vm.dirty_background_ratio = 5
 vm.dirty_ratio = 10
 
-# 3. Increase maximum memory-mapped file count for large segment indexes
+# Large deployments map many segment files; the default (65530) can be too low.
 vm.max_map_count = 1048576
-
-# 4. Retain dentries and inodes in page cache for fast segment lookup
-vm.vfs_cache_pressure = 50
 ```
+
+```bash
+# Is the working set in RAM? Watch major page faults and disk reads during load.
+vmstat 1 5                       # "si"/"so" should be 0; high "bi" means reads from disk
+cat /proc/$(pgrep -f qdrant)/status | grep -E 'VmRSS|VmSwap'
+```
+
+Size RAM so the hot part of the mmap'd data (the graph, and the quantized codes when they are not pinned with `always_ram`) fits in the page cache. Disk-backed layouts are fine on local NVMe and painful on network block storage, where each cache miss is a network round trip.
+
+### 6.9 Snapshot Backups, Recovery & Zero-Downtime Index Rebuilding
+
+#### 1. Snapshots in Qdrant
+
+A snapshot is an archive of a collection's segments and configuration, created while the collection keeps serving traffic. Tested against Qdrant 1.20:
+
+```bash
+# Create, list, then download a snapshot of one collection
+curl -s -X POST http://localhost:6333/collections/docs_v1/snapshots
+curl -s http://localhost:6333/collections/docs_v1/snapshots
+curl -s -o docs_v1.snapshot \
+  "http://localhost:6333/collections/docs_v1/snapshots/<name-from-the-list>"
+
+# Restore on another node from a URL or a local file path the server can read
+curl -s -X PUT http://localhost:6333/collections/docs_v1/snapshots/recover -H 'Content-Type: application/json' \
+  -d '{"location": "file:///qdrant/snapshots/docs_v1/<name>.snapshot"}'
+```
+
+In a cluster, snapshots are per node and per shard; back up every node, or use the managed offering's backup feature, and practise a restore before you need one.
+
+#### 2. pgvector: concurrent rebuilds and build settings
+
+From [`sql/06_operations.sql`](sql/06_operations.sql):
+
+```sql
+SET maintenance_work_mem = '256MB';            -- a graph that fits in memory builds much faster
+SET max_parallel_maintenance_workers = 2;      -- parallel HNSW builds (pgvector 0.6.0+)
+REINDEX INDEX CONCURRENTLY tickets_hnsw;       -- rebuild without blocking writes
+
+SELECT c.relname, pg_size_pretty(pg_relation_size(c.oid)) AS size
+FROM pg_class c
+WHERE c.relname IN ('tickets', 'tickets_hnsw', 'tickets_hnsw_t1', 'tickets_tenant')
+ORDER BY pg_relation_size(c.oid) DESC;
+```
+
+```text
+     relname     |  size
+-----------------+---------
+ tickets_hnsw    | 7216 kB
+ tickets_hnsw_t1 | 2904 kB
+ tickets         | 2288 kB
+ tickets_tenant  | 160 kB
+```
+
+The HNSW index on 20,000 16-dim vectors is three times the size of the table. Graph links per vector do not shrink with the dimension, so at low dimensions the index dominates; at 1,536 dimensions the vectors do. Watch a long build from another session with `SELECT phase, blocks_done, blocks_total FROM pg_stat_progress_create_index;`.
+
+#### 3. Zero-downtime rebuilds with aliases (blue/green collections)
+
+When the embedding model changes (768 to 1,536 dimensions) or the index parameters change (`m=16` to `m=32`), build a new collection next to the old one and switch an alias atomically:
+
+```mermaid
+flowchart LR
+    App["Application queries alias: docs"] --> Alias{"alias docs"}
+    Alias -->|"before"| V1["docs_v1: old model, live"]
+    Alias -.->|"after one atomic switch"| V2["docs_v2: new model, built in the background"]
+    Ingest["Ingestion: dual-write to v1 and v2 during the rebuild"] --> V1
+    Ingest --> V2
+```
+
+```bash
+curl -s -X POST http://localhost:6333/collections/aliases -H 'Content-Type: application/json' -d '{
+  "actions": [
+    { "delete_alias": { "alias_name": "docs" } },
+    { "create_alias": { "alias_name": "docs", "collection_name": "docs_v2" } }
+  ]
+}'
+curl -s http://localhost:6333/aliases
+```
+
+All actions in one request are applied together, so no query sees the alias missing. PostgreSQL gets the same guarantee from transactional DDL: `sql/06_operations.sql` swaps a view from `tickets` to a re-embedded `tickets_v2` inside `BEGIN ... COMMIT`. Masterclass M5 covers the full migration, including dual writes and shadow comparison.
+
+### 6.10 Observability: What to Measure and Alert On
+
+A vector database can be "up" and still wrong: recall can drift after deletes, a config change or a model update, without a single error. Monitor quality as well as health:
+
+| Signal | Source | Alert when |
+| --- | --- | --- |
+| p50 / p99 search latency, by collection and filter shape | Application metrics, Qdrant `/metrics` | p99 above SLO for 5 minutes |
+| QPS and error rate (timeouts, 5xx, `RESOURCE_EXHAUSTED`) | Application, gRPC metrics | Error rate above 1% |
+| `points_count` vs source-of-truth count | Collection info vs database | Drift above 0.1% for an hour |
+| `indexed_vectors_count / points_count` | Collection info | Below 0.95 outside bulk loads |
+| Segment count, optimizer status | Collection info | Optimizer error; segment count climbing for hours |
+| RAM, page-cache hit rate, major faults, disk read latency | Node exporter | RSS near the limit; sustained major faults |
+| Replica state, shard transfers | `GET /collections/{c}/cluster` | Any replica not `Active` for 10 minutes |
+| **Recall canary** | Scheduled job: ANN vs exact on a fixed query sample | Recall below target (for example 0.95) |
+| Ingestion lag | Kafka consumer lag | Lag above the freshness SLO |
+
+The recall canary is the signal teams most often miss. It needs a fixed sample of real queries and an exact search over the same data (a flat index, `params.exact: true` in Qdrant, or a sequential scan in PostgreSQL):
+
+```python
+import random
+
+from src.learn_vector_databases.sweep import make_clustered
+from src.learn_vector_databases.vectordb import DistanceMetric, ExactKNNIndex, HNSWIndex, VectorItem, recall_at_k
+
+
+def recall_canary(index, exact, sample_queries, k=10, ef_search=None):
+    """Mean recall@k of the live index against exact search on a fixed query sample."""
+    scores = [recall_at_k(index.search(q, k=k, ef_search=ef_search), exact.search(q, k), k) for q in sample_queries]
+    return sum(scores) / len(scores)
+
+
+vectors = make_clustered(1500, 32, spread=1.0)
+hnsw = HNSWIndex(dimensions=32, metric=DistanceMetric.COSINE, M=8, ef_construction=32)
+exact = ExactKNNIndex(metric=DistanceMetric.COSINE)
+for i, v in enumerate(vectors):
+    item = VectorItem(f"p{i}", v)
+    hnsw.add(item)
+    exact.add(item)
+
+queries = random.Random(1).sample(vectors, 30)
+for ef in (10, 64):
+    value = recall_canary(hnsw, exact, queries, ef_search=ef)
+    print(f"ef_search={ef:<3} recall@10={value:.3f} {'OK' if value >= 0.95 else 'ALERT'}")
+```
+
+```text
+ef_search=10  recall@10=0.997 OK
+ef_search=64  recall@10=1.000 OK
+```
+
+```mermaid
+flowchart LR
+    Cron["Scheduler, every 15 min"] --> Sample["Fixed sample of 200 real queries"]
+    Sample --> ANN["Production query path"]
+    Sample --> Exact["Exact search, same filters"]
+    ANN --> Cmp["recall@k"]
+    Exact --> Cmp
+    Cmp --> Metric["Gauge: vector_recall_canary"]
+    Metric --> Alert{"below target?"}
+    Alert -- yes --> Page["Alert with collection, filter shape, config version"]
+```
+
+Qdrant exposes Prometheus metrics at `GET /metrics` (for example `app_info`, `collections_total`, request counters and latency histograms); PostgreSQL has `pg_stat_statements` and `pg_stat_user_indexes` (`idx_scan` shows whether the HNSW index is used at all).
+
+### 6.11 Capacity Planning and Cost
+
+Capacity planning turns the Stage 3 and 4.11 arithmetic into a node count:
+
+| Input | Example |
+| --- | --- |
+| Vectors in 18 months | 200 million |
+| Dimensions, model | 1,024, cosine |
+| Layout | SQ8 codes in RAM, float32 originals on NVMe, graph in RAM |
+| Replication factor | 2 |
+| Peak QPS, recall target | 800 QPS at recall@10 >= 0.95, p99 < 80 ms |
+
+```python
+from src.learn_vector_databases.geometry import estimate_memory
+
+codes = estimate_memory(200_000_000, 1024, m=16, dtype="int8")
+originals = estimate_memory(200_000_000, 1024, m=16, dtype="float32").vectors_bytes
+ram_per_replica = codes.total_bytes * 1.4                # +40% for payload indexes, segments, headroom
+print(f"RAM per replica  {ram_per_replica / 2**30:,.0f} GiB")
+print(f"RAM total        {2 * ram_per_replica / 2**30:,.0f} GiB")
+print(f"NVMe total       {2 * originals / 2**30:,.0f} GiB")
+```
+
+```text
+RAM per replica  300 GiB
+RAM total        601 GiB
+NVMe total       1,526 GiB
+```
+
+With 128 GiB nodes and 70% usable for the database, that is about seven nodes; round up to eight so that losing one still leaves capacity, and create at least 16 shards so they spread evenly. Then validate QPS with a benchmark on one node holding one shard's worth of data (M1) and scale out by the measured per-node throughput, not by the RAM figure alone.
+
+| Lever | Saves | Costs |
+| --- | --- | --- |
+| float32 to SQ8 with rescoring | ~4x vector RAM | Small recall loss, rescoring reads |
+| Smaller model or Matryoshka truncation (M4) | RAM and CPU proportional to dimensions | Some recall; re-embedding |
+| Lower `m` | Graph RAM | Recall at a given `ef_search` |
+| Tiered tenants (5.9), offloading inactive tenants | RAM for idle data | Cold-start latency on reactivation |
+| Replication factor 2 instead of 3 | One third of the fleet | Less headroom during node loss |
+
+### 6.12 Pitfalls
+
+| Pitfall | Symptom | Fix |
+| --- | --- | --- |
+| Routing with Python's `hash()` or another per-process hash | Points "disappear" after a restart; each process routes differently | Use a stable hash (`stable_hash` with blake2b) or the engine's own routing. |
+| Fewer shards than future nodes | New nodes stay idle; cannot rebalance without resharding | Create several shards per node at the start (for example 2-4x the node count). |
+| Each shard returns `k / shards` results | Recall drops when the true neighbours cluster on one shard | Every shard returns the full `k` (or more), then merge. |
+| Read-your-writes path on async replicas | A user uploads a file and cannot find it | Use `consistency=majority` (Qdrant), `Session` (Milvus) or read the primary for that path. |
+| Bulk load with indexing enabled | Load takes hours; CPU pinned by repeated graph builds | Disable indexing during the load (`indexing_threshold: 0`), re-enable afterwards. |
+| Deletes without compaction | Memory and latency grow although `points_count` falls | Check tombstone ratio and optimizer status; tune `deleted_threshold`. |
+| mmap'd vectors on network block storage | p99 jumps from milliseconds to hundreds of milliseconds under load | Local NVMe for mmap layouts; keep quantized codes in RAM. |
+| Snapshots never restored | Restore fails during an incident (version mismatch, missing node snapshots) | Restore into a staging cluster on a schedule. |
+| No recall monitoring | Quality silently degrades after a config or model change | Run a recall canary against exact search (6.10). |
+
+### 6.13 Best Practices
+
+- **Plan shard count for the cluster you will have, not the one you have**: resharding is far harder than moving whole shards.
+- **Use replication for availability and reads, quantization for capacity**: do not add replicas to fix a RAM shortage.
+- **Make ingestion idempotent and ordered per document**: deterministic point ids plus partitioned topics make retries safe.
+- **Separate bulk loads from steady-state writes**: disable indexing for the load, then build once.
+- **Version everything that shapes vectors**: model name, dimensions, tokenizer, quantization and index parameters belong in collection metadata and alias names.
+- **Monitor recall as a first-class SLO**: latency without recall is half a picture.
+- **Rehearse failure**: kill a node, restore a snapshot and flip an alias in staging before production needs it.
+
+### 6.14 Hands-on Exercise
+
+1. Build `ConsistentHashRing([f"node{i}" for i in range(4)], vnodes=4)`, count keys per node for 10,000 keys, add `node4` and measure `moved_fraction`. Repeat with `vnodes=64`. **Expected:** with 4 virtual nodes the busiest node holds about 2.4x the keys of the quietest (1,416 to 3,465) and adding a node moves 28% of keys; with 64 the spread is 2,315 to 2,792 and 18% move.
+2. Write a test: 130 upserts with `seal_threshold=50` (two sealed segments, 30 growing), delete `p0`-`p44` (90% of the first segment), then call `compact(min_dead_ratio=0.5)`. **Expected:** it returns 0 (one segment rebuilt into one smaller segment), `sealed_segments` stays 2, `tombstones` becomes 0, `len(col)` is 85, and the second segment's `index` is the same object as before (`is`), proving untouched segments are not rebuilt.
+3. Run `sql/04_filtering.sql` and `sql/06_operations.sql`, note `idx_scan` for `tickets_hnsw_t1`, then run `SELECT id FROM tickets WHERE tenant_id = 1 ORDER BY embedding <=> (SELECT embedding FROM tickets WHERE id = 2) LIMIT 5;` three times and query `pg_stat_user_indexes` again a second later. **Expected:** `idx_scan` for the partial index rises by 3 while the shared `tickets_hnsw` count does not change: the planner routes tenant 1 to its own graph.
+
+Solutions: [`src/learn_vector_databases/cluster.py`](src/learn_vector_databases/cluster.py), [`src/learn_vector_databases/segments.py`](src/learn_vector_databases/segments.py), [`tests/test_stages_4_6.py`](tests/test_stages_4_6.py), [`sql/06_operations.sql`](sql/06_operations.sql).
 
 [Back to top ⤴️](#-table-of-contents)
 
@@ -2230,22 +3220,23 @@ Every tuning decision in this guide ends with "measure it". This masterclass is 
 
 ### M1.1 The ANN-Benchmarks Methodology: Recall@K vs QPS vs Build Cost
 
-In production vector search evaluations, marketing claims like *"10x faster"* are meaningless without standardized benchmarking metrics. The common reference is the **ANN-Benchmarks** methodology (Aumüller, Bernhardsson and Faithfull), which reports four quantities together:
+Claims such as "10x faster" mean nothing without the recall at which they were measured. The common reference is the **ANN-Benchmarks** methodology (Aumüller, Bernhardsson and Faithfull), which reports several quantities together:
 
 ```mermaid
-graph LR
-    subgraph Metrics["The 4 Dimensional Vector Benchmark Framework"]
-        M1["1. Recall@K: % of true ground-truth nearest neighbors found"]
-        M2["2. Queries Per Second (QPS): System query throughput under load"]
-        M3["3. Index Build Time & Ingestion Rate: Vectors indexed per second"]
-        M4["4. Memory Saturation: RAM & Disk footprint in bytes per vector"]
+flowchart LR
+    subgraph Metrics["What a vector benchmark must report together"]
+        M1["Recall@K against exact ground truth"]
+        M2["Throughput (QPS) at a stated concurrency, and p50 / p99 latency"]
+        M3["Index build time and ingestion rate"]
+        M4["Memory and disk per vector"]
     end
 ```
 
-#### How to Measure True Recall@K:
-1. **Compute Ground Truth**: Run an exact brute-force linear scan (Flat index) to find the absolute true $K$ nearest neighbors for 10,000 test queries: $G_q$.
-2. **Execute ANN Query**: Run the identical 10,000 queries against the approximate index (HNSW / IVF) to retrieve candidate set: $A_q$.
-3. **Compute Set Intersection**:
+#### How to measure true Recall@K
+
+1. **Compute ground truth**: run exact search (a flat index or a full scan) to find the true $K$ nearest neighbours $G_q$ for each test query.
+2. **Run the ANN query**: the same queries against the approximate index return $A_q$.
+3. **Average the overlap**:
    $$\text{Recall@K} = \frac{1}{|Q|} \sum_{q \in Q} \frac{|A_q \cap G_q|}{K}$$
 
 Many production retrieval systems set a target such as recall@10 of 0.95-0.98 at a fixed p99 latency, then find the cheapest configuration that meets it. Report recall and latency together: either number alone is meaningless, because any index can be made perfect (scan everything) or fast (return anything).
@@ -2257,6 +3248,7 @@ Many production retrieval systems set a target such as recall@10 of 0.95-0.98 at
 ```bash
 python -m src.learn_vector_databases.sweep --points 1000 --dims 32
 python -m src.learn_vector_databases.sweep --quantization --points 2000 --dims 64
+python -m src.learn_vector_databases.filtering      # the same method with filters (Stage 5.3)
 ```
 
 ```python
@@ -2269,138 +3261,726 @@ for ef, recall, ms in res["hnsw"]:
 
 Each `(setting, recall, latency)` triple is one point on the Pareto curve. The configuration to ship is the cheapest point at or above your recall target.
 
-### M1.3 Production Checklist
+```mermaid
+flowchart TD
+    Data["Sample of production vectors + real queries"] --> GT["Exact ground truth, same metric and filters"]
+    Data --> Build["Build candidate configs: m, ef_construction, quantization"]
+    Build --> Sweep["Sweep query knobs: ef_search, oversampling, nprobe"]
+    GT --> Score["recall@k per point"]
+    Sweep --> Score
+    Sweep --> Lat["p50 / p99 at fixed concurrency"]
+    Score --> Pareto["Pareto frontier"]
+    Lat --> Pareto
+    Pareto --> Pick["Cheapest config meeting the recall and latency targets"]
+```
+
+### M1.3 Benchmark Tools and What Each Answers
+
+| Tool | Measures | Good for | Blind spots |
+| --- | --- | --- | --- |
+| ANN-Benchmarks | Recall vs QPS for index libraries, single thread | Comparing algorithms and parameters | No filters, no concurrency, no network or durability |
+| big-ann-benchmarks | Billion-scale tracks (filtered, sparse, streaming in later rounds) | Algorithms under memory limits | Research setups, not your workload |
+| VectorDBBench | End-to-end database runs: load, concurrency, filters | Shortlisting engines | Vendor-run results need rerunning on your hardware |
+| Engine's own tooling (for example a load generator) | Throughput for one engine | Capacity tests | Not comparable across engines |
+| Your own harness (`sweep.py`, `filtering.py`) | Your vectors, your filters, your recall target | The final decision | Needs exact ground truth and real queries |
+
+### M1.4 Production Checklist
 
 - Ground truth comes from exact search over the same data and metric, on queries sampled from real traffic (not from the indexed vectors themselves).
 - Report recall@k, p50/p99 latency, QPS at a fixed concurrency, build time and memory together.
 - Warm caches before measuring, and measure again cold if restarts matter to you.
 - Benchmark with filters and tenant distributions that match production; unfiltered numbers flatter every engine.
+- Load the data volume you expect in a year; recall and latency at 1% of the data do not extrapolate.
+- Run benchmarks while ingesting if production writes continuously; segment merges change the numbers.
 - Re-run the benchmark when the embedding model, the data volume or the engine version changes.
 
 [Back to top ⤴️](#-table-of-contents)
 
 ---
 
-## M2. Masterclass: Production Blueprint, a Multi-Tenant Qdrant Service
+## M2. Masterclass: Hybrid Retrieval and Reranking Pipelines
 
-This blueprint combines Stages 2-5 in one service: tuned HNSW, SQ8 with originals on disk, payload indexes for tenant isolation, batched upserts and filtered queries with a per-query `hnsw_ef`.
+Most production RAG and search systems do not run one vector query. They run several retrievers, fuse their candidates and rerank a short list with a slower, more accurate model. This masterclass builds that pipeline, extending Stage 5.10-5.12.
 
-### M2.1 The Service Class
+### M2.1 How a Multi-Stage Retrieval Pipeline Works
 
-The code uses `qdrant-client` 1.10 or newer (`pip install qdrant-client`) against a local Qdrant started as in Stage 1.3.
+Each stage trades recall for precision at a different cost. Cheap retrievers cast a wide net; the reranker spends its budget only on a few dozen candidates.
+
+```mermaid
+flowchart LR
+    Q["Query"] --> D["Dense ANN: top 50, ~5 ms"]
+    Q --> L["BM25 / sparse: top 50, ~5 ms"]
+    Q --> M["Metadata boosts: recency, popularity"]
+    D --> F["Fusion: RRF or DBSF, top 30"]
+    L --> F
+    F --> X["Cross-encoder rerank: 30 pairs, 20-100 ms on GPU"]
+    M --> X
+    X --> K["Top 5 to the LLM or the UI"]
+```
+
+| Stage | Model type | Sees the query and document | Cost per document | Typical depth |
+| --- | --- | --- | --- | --- |
+| Dense retrieval | Bi-encoder: query and documents embedded separately | Separately, compared by one dot product | One distance computation | 50-200 |
+| Lexical retrieval | BM25 or learned sparse (SPLADE) | Separately, matched by terms | Posting-list traversal | 50-200 |
+| Fusion | Rank arithmetic | Neither | Negligible | 20-100 |
+| Reranking | Cross-encoder (or an LLM) | Together, full attention across both | One model forward pass | 10-50 |
+
+A bi-encoder must compress a document into one vector before it knows the query; a cross-encoder reads query and document together, which is why it ranks better and why it cannot be precomputed.
+
+### M2.2 Worked Example: Fusion in the Starter and in Qdrant
+
+The starter's fusion functions ([`hybrid.py`](src/learn_vector_databases/hybrid.py)) and the Qdrant Query API produce the same kind of result. Both were run for this guide on the same three documents (dense vectors and sparse term ids as in Stage 5.10):
+
+```bash
+for fusion in rrf dbsf; do
+  curl -s -X POST http://localhost:6333/collections/kb/points/query -H 'Content-Type: application/json' -d "{
+    \"prefetch\": [
+      { \"query\": [0.9, 0.4, 0, 0], \"using\": \"dense\", \"limit\": 20 },
+      { \"query\": { \"indices\": [101, 202], \"values\": [1.0, 1.0] }, \"using\": \"bm25\", \"limit\": 20 }
+    ],
+    \"query\": { \"fusion\": \"$fusion\" },
+    \"limit\": 3
+  }"
+  echo
+done
+```
+
+```text
+{"result":{"points":[{"id":4,"score":0.8333334},{"id":1,"score":0.75},{"id":2,"score":0.33333334}]}, ...}
+{"result":{"points":[{"id":4,"score":0.9886846},{"id":1,"score":0.9257834},{"id":2,"score":0.5855321}]}, ...}
+```
+
+The RRF scores match $1/(2 + r)$ summed over both lists with $r$ counted from 0: point 4 is first in dense and second in sparse, $1/2 + 1/3 = 0.833$. That is a much smaller constant than the textbook $k = 60$ the starter uses, so the top ranks count for more. With `"query": {"rrf": {"k": 60}}` the same request returned 0.03306 for point 4, which is $1/60 + 1/61$. Compare **orderings** across systems, not raw scores; Elasticsearch's `rrf` retriever and Milvus's `RRFRanker` have their own defaults too.
+
+Multi-stage queries nest: a prefetch can itself contain prefetches, so "fuse dense and sparse, then rescore the fused list with a third vector" is one request:
+
+```bash
+curl -s -X POST http://localhost:6333/collections/kb/points/query -H 'Content-Type: application/json' -d '{
+  "prefetch": {
+    "prefetch": [
+      { "query": [0.9, 0.4, 0, 0], "using": "dense", "limit": 50 },
+      { "query": { "indices": [101, 202], "values": [1.0, 1.0] }, "using": "bm25", "limit": 50 }
+    ],
+    "query": { "fusion": "rrf" },
+    "limit": 30
+  },
+  "query": [0.9, 0.4, 0, 0],
+  "using": "dense",
+  "limit": 5
+}'
+```
+
+### M2.3 Cross-Encoder Reranking
+
+A cross-encoder scores `(query, passage)` pairs. The `sentence-transformers` library wraps open models such as the MS MARCO MiniLM rerankers; hosted rerank APIs (Cohere, Voyage, Jina and others) take the same inputs over HTTP.
+
+```python
+# pip install sentence-transformers
+from sentence_transformers import CrossEncoder
+
+from src.learn_vector_databases.hybrid import BM25Index, rrf
+
+corpus = {
+    "kb1": "Patch for CVE-2024-38077 remote desktop licensing buffer overflow",
+    "kb2": "How to harden remote desktop gateways against memory corruption attacks",
+    "kb4": "Remote desktop licensing service: install and activate",
+    "kb5": "Heap overflow mitigations in Windows services explained",
+}
+query = "is there a fix for CVE-2024-38077?"
+
+bm25 = BM25Index()
+for doc_id, text in corpus.items():
+    bm25.add(doc_id, text)
+dense = [("kb2", 0.83), ("kb5", 0.80), ("kb1", 0.78), ("kb4", 0.61)]   # from your embedding search
+candidates = [doc_id for doc_id, _ in rrf([dense, bm25.search(query, 20)], limit=30)]
+
+reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
+scores = reranker.predict([(query, corpus[d]) for d in candidates])
+for doc_id, score in sorted(zip(candidates, scores), key=lambda p: -p[1]):
+    print(f"{score:7.3f}  {doc_id}  {corpus[doc_id]}")
+```
+
+| Line / API | Role | What happens at runtime |
+| --- | --- | --- |
+| `rrf([dense, bm25.search(...)], limit=30)` | Candidate set | Union of both retrievers, ordered by agreement; 30 is the rerank budget. |
+| `CrossEncoder(name)` | Model load | Downloads the model once; load it at process start, not per request. |
+| `reranker.predict(pairs)` | Scoring | One forward pass per pair, batched; returns relevance logits (higher is better). |
+| `sorted(zip(...))` | Final order | The reranker's order replaces the fused order. |
+
+Rerank latency grows linearly with candidates and with passage length. Cap both: rerank 20-50 candidates, truncate passages to the model's maximum input length, and cache scores for repeated queries.
+
+### M2.4 Trade-offs: Which Pipeline to Run
+
+| Pipeline | Quality on mixed queries | Latency | Cost | Choose when |
+| --- | --- | --- | --- | --- |
+| Dense only | Good on paraphrases, weak on codes and names | Lowest | Lowest | Short natural-language queries over prose |
+| Lexical only | Strong on exact terms, weak on paraphrase | Low | Low | Code search, logs, identifiers |
+| Hybrid + RRF | Robust across query types | Low (two parallel retrievers) | Low | The default starting point for RAG |
+| Hybrid + weighted fusion | Better than RRF once tuned | Low | Low + tuning time | You have judged queries to tune `alpha` |
+| Hybrid + cross-encoder | Usually the best ranking | +20-100 ms (GPU) or more on CPU | Model hosting | Top-5 quality matters (RAG context, support search) |
+| Hybrid + LLM reranker | Can follow complex instructions | Hundreds of ms or more | Highest | Low QPS, high-value queries |
+
+### M2.5 Production Checklist
+
+- Build a judged query set (a few hundred queries with relevant documents marked) before tuning fusion or adding a reranker.
+- Track nDCG@10 or recall@k of the final list, not only of each retriever.
+- Run retrievers in parallel; the pipeline's latency is the slowest retriever plus fusion plus rerank.
+- Set a timeout on the reranker and fall back to the fused order if it is exceeded.
+- Version the sparse encoder and the reranker with the collection, like the embedding model.
+- Log candidate lists with their source retriever so you can see which retriever found each final result.
+
+[Back to top ⤴️](#-table-of-contents)
+
+---
+
+## M3. Masterclass: Multi-Vector Retrieval and Late Interaction
+
+A single embedding per document forces a passage that covers three topics into one point in space. Late-interaction models (ColBERT and its successors, and ColPali-style models for document images) keep one vector **per token** and compare query tokens to document tokens at search time. This masterclass shows how that scoring works, why it costs so much storage, and how engines serve it.
+
+### M3.1 How MaxSim Scoring Works
+
+For a query with token vectors $q_1 \dots q_n$ and a document with token vectors $d_1 \dots d_m$:
+
+$$\text{MaxSim}(Q, D) = \sum_{i=1}^{n} \max_{j} \; q_i \cdot d_j$$
+
+Each query token finds its best-matching document token; the document score is the sum of those best matches.
+
+```mermaid
+flowchart LR
+    subgraph Query["Query tokens"]
+        q1["q1: 'reset'"]
+        q2["q2: 'password'"]
+    end
+    subgraph Doc["Document tokens"]
+        d1["d1: 'forgot'"]
+        d2["d2: 'password'"]
+        d3["d3: 'sign-in'"]
+        d4["d4: 'reset'"]
+    end
+    q1 -->|"max = q1 . d4"| S["Sum of per-token maxima = document score"]
+    q2 -->|"max = q2 . d2"| S
+```
+
+```python
+from src.learn_vector_databases.multivector import maxsim
+
+q = [[1.0, 0.0], [0.0, 1.0]]
+d = [[1.0, 0.0], [0.6, 0.8]]
+print(maxsim(q, d))      # 1.0 (q1 matches d1) + 0.8 (q2 best matches d2) = 1.8
+```
+
+A pooled (averaged) vector loses this: a document about "password reset" and "SAML" averages into a point near neither, while MaxSim still matches both query topics to the right tokens.
+
+### M3.2 Worked Example: Candidate Generation Decides Recall
+
+Exact MaxSim over every document is too slow at scale, so engines first generate candidates cheaply and run MaxSim only on them. [`multivector.py`](src/learn_vector_databases/multivector.py) compares two candidate generators against exact MaxSim, on 300 synthetic documents that each mix 2-4 topics (`python -m src.learn_vector_databases.multivector`):
+
+```python
+from src.learn_vector_databases.multivector import MultiVectorIndex, synthetic_corpus
+
+corpus, queries = synthetic_corpus()          # 300 docs, 2-4 topics each, 3-8 tokens per topic
+index = MultiVectorIndex()
+for doc_id, tokens in corpus.items():
+    index.add(doc_id, tokens)
+
+q = queries[0]
+exact = index.search_exact(q, 10)                         # MaxSim on every document
+pooled = index.search(q, 10, candidates=30)               # mean-pooled shortlist, then MaxSim
+token = index.search_token_candidates(q, 10, per_token=30)  # nearest tokens per query token, then MaxSim
+```
+
+```text
+pooled shortlist  10 -> MaxSim recall@10 = 0.290
+pooled shortlist  30 -> MaxSim recall@10 = 0.535
+pooled shortlist 100 -> MaxSim recall@10 = 0.850
+token candidates  10 per query token -> recall@10 = 0.765
+token candidates  30 per query token -> recall@10 = 1.000
+storage (floats): {'token_vectors': 160672, 'pooled_vectors': 9600}
+```
+
+- **Pooled candidates miss multi-topic documents**: even a 100-document shortlist (a third of the corpus) recovers only 85% of the true top 10.
+- **Token-level candidates match the scoring model**: each query token pulls documents that own one of its nearest tokens, which is how ColBERT's original retrieval worked. Thirty tokens per query token reached full recall.
+- **Storage is the price**: 160,672 floats of token vectors against 9,600 for one pooled vector per document, about 17x. Real ColBERT indexes compress token vectors (residual compression and centroids in PLAID) for this reason.
+
+### M3.3 Multi-Vectors in Qdrant: Funnel with a Cheap First Stage
+
+Qdrant stores a multi-vector as one named vector with `multivector_config` and scores it with MaxSim. Setting `hnsw_config.m: 0` on that vector skips building a graph over token vectors, because it is used only for rescoring. The first stage uses a cheap dense vector. Tested against Qdrant 1.20:
+
+```bash
+curl -s -X PUT http://localhost:6333/collections/mv -H 'Content-Type: application/json' -d '{
+  "vectors": {
+    "small":   { "size": 2, "distance": "Cosine" },
+    "full":    { "size": 4, "distance": "Cosine" },
+    "colbert": { "size": 4, "distance": "Cosine",
+                 "multivector_config": { "comparator": "max_sim" },
+                 "hnsw_config": { "m": 0 } }
+  }
+}'
+
+curl -s -X PUT "http://localhost:6333/collections/mv/points?wait=true" -H 'Content-Type: application/json' -d '{
+  "points": [
+    { "id": 1, "vector": { "small": [0.9, 0.1], "full": [0.9, 0.1, 0.3, 0],
+                           "colbert": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]] } },
+    { "id": 2, "vector": { "small": [0.8, 0.3], "full": [0.8, 0.3, 0, 0.4],
+                           "colbert": [[0.7, 0.7, 0, 0], [0.5, 0.5, 0.5, 0.5], [0, 0, 0, 1]] } }
+  ]
+}'
+
+# small -> full -> MaxSim, one request
+curl -s -X POST http://localhost:6333/collections/mv/points/query -H 'Content-Type: application/json' -d '{
+  "prefetch": {
+    "prefetch": { "query": [0.9, 0.1], "using": "small", "limit": 100 },
+    "query": [0.9, 0.1, 0.3, 0], "using": "full", "limit": 20
+  },
+  "query": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]],
+  "using": "colbert",
+  "limit": 2
+}'
+```
+
+```text
+{"result":{"points":[{"id":1,"version":1,"score":3.0},{"id":2,"version":1,"score":1.9142135}]}, ...}
+```
+
+Point 1 scores 3.0 because each of the three query tokens matches one of its tokens exactly. One caution from testing: a multi-vector with exactly **two** token vectors was rejected by Qdrant 1.20's request validation ("indices: must be unique"), apparently because the two-element list was also a valid shape for a sparse vector. Real token sequences are longer, but keep the case in mind when writing tests with tiny fixtures.
+
+### M3.4 Trade-offs: Single Vector, Multi-Vector, Cross-Encoder
+
+| Approach | Index size per document | Query cost | Quality on long or multi-topic passages | Precomputable |
+| --- | --- | --- | --- | --- |
+| Single dense vector | 1 x d floats | One ANN search | Weakest; topics are averaged | Yes |
+| Multi-vector (late interaction) | tokens x d (often 100-300 tokens, compressed) | Candidates + MaxSim on the shortlist | Strong; token-level matching | Yes |
+| Cross-encoder rerank | None beyond the first stage | One model pass per candidate | Strongest per pair | No, needs the query |
+| Smaller chunks + single vector | More vectors, each 1 x d | One ANN search | Better than big chunks; loses context across chunks | Yes |
+
+Research approaches such as MUVERA turn a multi-vector set into one fixed-size vector for the first stage, so a standard HNSW index can generate candidates for MaxSim rescoring. The pattern is the same as M3.3: a cheap single-vector stage, then exact late interaction on the shortlist.
+
+### M3.5 Production Checklist
+
+- Budget storage first: tokens per document x dimensions x bytes, times replicas; quantize token vectors if the engine supports it.
+- Use multi-vectors for rescoring a shortlist, not as the only index; disable HNSW on the token vectors (`m: 0`) when they only rescore.
+- Measure candidate-generation recall against exact MaxSim (M3.2), not just final quality.
+- Keep the document's token count bounded (chunking, model max length) so the worst-case MaxSim cost is bounded.
+- Version the late-interaction model with the collection; token vectors from two model versions are not comparable.
+
+[Back to top ⤴️](#-table-of-contents)
+
+---
+
+## M4. Masterclass: Matryoshka Embeddings and Funnel Search
+
+Matryoshka Representation Learning (MRL) trains an embedding model so that the first 64, 128 or 256 dimensions are a usable embedding on their own. Several current embedding models are trained this way and accept a `dimensions` parameter (OpenAI's `text-embedding-3` family, Nomic, Jina and others). That turns dimensionality into a runtime knob: search a short prefix for speed, rescore with the full vector for quality.
+
+### M4.1 How Truncation and Funnel Search Work
+
+```mermaid
+flowchart LR
+    Full["Full vector: 1,024 dims"] --> T["Keep first 128 dims, re-normalise"]
+    T --> I["HNSW index on 128-dim prefixes (8x smaller)"]
+    Q["Query: full vector"] --> QT["Query prefix: 128 dims"]
+    QT --> I
+    I --> SL["Shortlist: 100 candidates"]
+    SL --> R["Rescore with full 1,024-dim vectors"]
+    Q --> R
+    R --> K["Top k"]
+```
+
+Truncation must **re-normalise**: the prefix of a unit vector is shorter than 1, and cosine or dot-product scores on unnormalised prefixes are wrong.
+
+```python
+from src.learn_vector_databases.matryoshka import truncate
+
+print(truncate([3.0, 4.0, 12.0], 2))     # [0.6, 0.8]: first two values, rescaled to unit length
+```
+
+### M4.2 Worked Example: Prefix Size vs Shortlist
+
+[`matryoshka.py`](src/learn_vector_databases/matryoshka.py) generates 3,000 128-dim vectors whose variance decays across dimensions (a stand-in for an MRL model), then measures recall@10 against exact full-dimension search. Cost is counted in multiply-adds relative to a full scan (`python -m src.learn_vector_databases.matryoshka`):
+
+```python
+from src.learn_vector_databases.matryoshka import exact_top, funnel_search, matryoshka_like, truncate
+
+data = matryoshka_like(3030, dims=128)
+corpus, queries = data[:3000], data[3000:]
+short = [truncate(v, 16) for v in corpus]                 # store the 16-dim prefixes
+ids, cost = funnel_search(corpus, short, queries[0], k=10, shortlist=30)
+truth = exact_top(corpus, queries[0], 10)
+print(len(set(ids) & set(truth)) / 10, cost / (3000 * 128))
+```
+
+| Prefix dims | Rescore shortlist | Recall@10 | Cost vs full scan |
+| --- | --- | --- | --- |
+| 8 | none | 0.393 | 0.062 |
+| 8 | 30 | 0.703 | 0.072 |
+| 8 | 100 | 0.900 | 0.096 |
+| 16 | none | 0.683 | 0.125 |
+| 16 | 30 | 0.953 | 0.135 |
+| 16 | 100 | 0.967 | 0.158 |
+| 32 | none | 0.887 | 0.250 |
+| 32 | 30 | 0.990 | 0.260 |
+| 32 | 100 | 1.000 | 0.283 |
+
+The prefix alone is a weak ranker (0.683 at 16 dims) but a good **candidate generator**: rescoring only 30 candidates with full vectors lifts it to 0.953 at 13.5% of the full-scan cost. This is the same "compressed codes find the neighbourhood, originals pick the winners" pattern as quantization rescoring in Stage 3.8, applied to dimensions instead of bits. The two combine: a binary-quantized 256-dim prefix in RAM is a very small first stage.
+
+### M4.3 Funnels in Qdrant and pgvector
+
+**Qdrant**: store the prefix and the full vector as two named vectors and nest the prefetch (the same request shape as M3.3, without the multi-vector stage):
+
+```bash
+curl -s -X POST http://localhost:6333/collections/mv/points/query -H 'Content-Type: application/json' -d '{
+  "prefetch": { "query": [0.9, 0.1], "using": "small", "limit": 100 },
+  "query": [0.9, 0.1, 0.3, 0],
+  "using": "full",
+  "limit": 10
+}'
+```
+
+**pgvector**: index an expression over the prefix with `subvector` and `l2_normalize` (both pgvector 0.7.0+), shortlist with that index, then re-rank with the full column. From [`sql/07_funnel.sql`](sql/07_funnel.sql), which builds 5,000 16-dim vectors with decaying variance:
+
+```sql
+CREATE INDEX docs_mrl_prefix ON docs_mrl
+    USING hnsw ((l2_normalize(subvector(embedding, 1, 8))::vector(8)) vector_cosine_ops);
+
+WITH q AS (SELECT embedding AS v FROM docs_mrl WHERE id = 42),
+shortlist AS (
+    SELECT id, embedding
+    FROM docs_mrl
+    ORDER BY l2_normalize(subvector(embedding, 1, 8))::vector(8)
+             <=> l2_normalize(subvector((SELECT v FROM q), 1, 8))::vector(8)
+    LIMIT 100
+)
+SELECT id FROM shortlist ORDER BY embedding <=> (SELECT v FROM q) LIMIT 10;
+```
+
+```text
+NOTICE:  funnel recall@10 = 10/10
+```
+
+The `ORDER BY` expression must match the index expression exactly, cast included, or PostgreSQL falls back to a sequential scan; the script checks the plan for `docs_mrl_prefix`. The same funnel over the uniformly random `docs` table from `sql/02_indexes.sql` recovered only 4-5 of the true top 10 in test runs: without the Matryoshka property, the first half of the dimensions is no better than any other half.
+
+### M4.4 Trade-offs: Ways to Shrink the First Stage
+
+| Technique | Shrinks | Needs | Recall recovery | Re-embedding needed |
+| --- | --- | --- | --- | --- |
+| Matryoshka truncation | Dimensions (2-16x) | A model trained with MRL | Rescore with full vectors | No, if you stored full vectors |
+| Scalar quantization (SQ8) | Bytes per dimension (4x) | Nothing | Usually small loss; rescoring optional | No |
+| Binary quantization | Bytes per dimension (32x) | A model that tolerates it | Rescoring required | No |
+| PCA or random projection | Dimensions | A fitted projection | Rescoring | No, but projection must be refit |
+| Smaller embedding model | Dimensions and model cost | A new model | No rescoring possible | Yes |
+
+### M4.5 Production Checklist
+
+- Confirm the model is trained for truncation; truncating an ordinary embedding loses far more quality.
+- Store full-dimension vectors (on disk is fine) so you can rescore and change the prefix size later.
+- Re-normalise prefixes before indexing and at query time.
+- Tune prefix size and shortlist together against a recall target, as in M4.2.
+- Keep the prefix size in the collection's metadata and alias name; mixing prefix sizes in one index silently breaks scores.
+
+[Back to top ⤴️](#-table-of-contents)
+
+---
+
+## M5. Masterclass: Zero-Downtime Embedding Model Migration
+
+Embedding models improve every few months, and a vector from model A cannot be compared with a vector from model B. Moving to a new model means re-embedding every document while search keeps working. This masterclass turns the alias swap from Stage 6.9 into a complete, reversible procedure.
+
+### M5.1 The Migration State Machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> Live_v1
+    Live_v1 --> DualWrite: create v2, start writing to both
+    DualWrite --> Backfill: copy history into v2 in checkpointed batches
+    Backfill --> Shadow: v2 complete, compare results on real queries
+    Shadow --> Backfill: gaps found, replay failures
+    Shadow --> Cutover: overlap and judged quality acceptable
+    Cutover --> Rollback: errors or quality drop
+    Rollback --> Shadow
+    Cutover --> Retire_v1: rollback window passed
+    Retire_v1 --> [*]
+```
+
+| Phase | Reads go to | Writes go to | Exit criterion |
+| --- | --- | --- | --- |
+| Live v1 | v1 | v1 | New model chosen |
+| Dual write | v1 | v1 and v2 | Dual writes running without failures |
+| Backfill | v1 | v1 and v2 | v2 point count equals the source of truth |
+| Shadow | v1 (v2 in the background) | v1 and v2 | Overlap and judged metrics reviewed |
+| Cutover | v2 (alias flipped) | v1 and v2 | Error rate and quality stable |
+| Retire | v2 | v2 | Rollback window over; v1 dropped |
+
+Dual writes start **before** the backfill so no document changed during the backfill is missed: the backfill may overwrite a newer dual-written version with an older one only if it reads stale data, which is why the backfill reads from the source of truth and upserts are keyed by a deterministic id.
+
+### M5.2 Worked Example: The Pieces in Code
+
+[`migration.py`](src/learn_vector_databases/migration.py) has the four building blocks; [`blueprint.py`](src/learn_vector_databases/blueprint.py) uses them in a full service (M6).
+
+```python
+from src.learn_vector_databases.blueprint import hashing_embedder
+from src.learn_vector_databases.migration import AliasRegistry, Backfill, DualWriter, shadow_compare
+from src.learn_vector_databases.segments import SegmentedCollection
+from src.learn_vector_databases.vectordb import VectorItem
+
+model_v1, model_v2 = hashing_embedder(32), hashing_embedder(64)     # stand-ins for two embedding models
+collections = {"docs_v1": SegmentedCollection(32), "docs_v2": SegmentedCollection(64)}
+source = {f"d{i}": f"support article {i} about topic {i % 9}" for i in range(300)}   # source of truth
+
+
+def make_item(doc_id, vector, payload):
+    return VectorItem(doc_id, vector, payload)
+
+
+for doc_id, text in source.items():                                   # v1 is live
+    collections["docs_v1"].upsert(make_item(doc_id, model_v1(text), {}))
+aliases = AliasRegistry()
+aliases.point("docs", "docs_v1")
+
+# 1. Dual-write from now on: update the source of truth, then both collections.
+writer = DualWriter(collections["docs_v1"], model_v1, collections["docs_v2"], model_v2)
+source["d7"] = "support article 7 rewritten about refunds"
+writer.write("d7", source["d7"], {}, make_item)
+
+# 2. Backfill v2 from the source of truth in resumable batches.
+backfill = Backfill(batch_size=100)
+backfill.run([(d, t, {}) for d, t in source.items()], collections["docs_v2"], model_v2, make_item)
+print("backfilled:", backfill.checkpoint, "points in v2:", len(collections["docs_v2"]))
+
+
+# 3. Shadow-read the same queries against both versions.
+def search(name, embed):
+    return lambda q: [it.id for it, _ in collections[name].search(embed(q), k=10)]
+
+
+report = shadow_compare(["refunds", "topic 3", "support article 12"],
+                        search("docs_v1", model_v1), search("docs_v2", model_v2), k=10, worst=1)
+print("shadow:", report)
+
+# 4. Cut over atomically; one call rolls back.
+aliases.point("docs", "docs_v2")
+print("live:", aliases.resolve("docs"), "| after rollback:", aliases.rollback("docs"))
+```
+
+```text
+backfilled: 300 points in v2: 300
+shadow: {'mean_overlap': 0.5, 'worst': [(0.3, 'support article 12')]}
+live: docs_v2 | after rollback: docs_v1
+```
+
+The update to `d7` reaches v2 twice, once through the dual write and once through the backfill, and both carry the new text because the backfill reads the source of truth, not v1. Run the module itself with `python -m src.learn_vector_databases.migration` for a checkpoint-and-resume demo.
+
+| Piece | Guarantees | Does not guarantee |
+| --- | --- | --- |
+| `AliasRegistry.point` | Readers see the old or the new target, never neither | That v2 is complete; check counts first |
+| `DualWriter.write` | v1 writes succeed even if v2 is down; v2 failures are recorded | Ordering between the two collections |
+| `Backfill.run` | Resumable, idempotent batches | Freshness; dual writes cover changes during the run |
+| `shadow_compare` | Finds queries whose results changed the most | That the new results are better; that needs judged labels |
+
+Low overlap is not failure: a better model is supposed to change results. Use overlap to find the queries to review, and judged relevance (nDCG, recall on labelled queries) to decide.
+
+### M5.3 Engine Commands for Each Step
+
+| Step | Qdrant | pgvector | Milvus |
+| --- | --- | --- | --- |
+| Create v2 | `PUT /collections/docs_v2` with the new size | `CREATE TABLE docs_v2 (... vector(1536))` or a new column | `create_collection("docs_v2", ...)` |
+| Bulk load | `indexing_threshold: 0` during the load (6.6) | `COPY`, then `CREATE INDEX` | `insert` in batches, or bulk import from files |
+| Cut over | `POST /collections/aliases` with delete + create in one request | Swap a view in one transaction (`sql/06_operations.sql`) | `alter_alias("docs_v2", "docs")` |
+| Roll back | Point the alias back | Swap the view back | `alter_alias("docs_v1", "docs")` |
+| Retire | `DELETE /collections/docs_v1` | `DROP TABLE docs_v1` | `drop_collection("docs_v1")` |
+
+A same-table pgvector migration is also possible: add `embedding_v2 vector(1536)`, backfill it in batches, build the index with `CREATE INDEX CONCURRENTLY`, switch the query, then drop the old column. It avoids copying payload columns but makes the table temporarily wider.
+
+### M5.4 Trade-offs: Migration Strategies
+
+| Strategy | Downtime | Extra capacity | Rollback | Risk |
+| --- | --- | --- | --- | --- |
+| In-place re-embed (overwrite vectors) | None, but results are mixed during the run | None | Re-embed again | Mixed-model results compare vectors that are not comparable |
+| Blue/green collections + alias | None | 2x storage during migration | Instant alias flip | Needs dual writes and a backfill |
+| New vector field in the same collection (named vector or column) | None | Extra vector per point | Switch the query field back | Collection is larger until the old field is dropped |
+| Stop-the-world rebuild | Minutes to hours | None | Restore a snapshot | Only acceptable for internal tools |
+
+### M5.5 Production Checklist
+
+- Store the model name, version and dimensions with every collection (metadata, alias naming such as `docs_te3l_1536_v2`).
+- Keep the source text (or a pointer to it) for every vector; without it you cannot re-embed.
+- Start dual writes before the backfill and replay recorded failures before the shadow phase.
+- Compare counts per tenant between v1, v2 and the source of truth before cutting over.
+- Run shadow reads on real traffic and review the lowest-overlap queries by hand or with judged labels.
+- Keep v1 until the rollback window has passed, then delete it and its snapshots on purpose.
+- Re-embed queries with the same model as the collection they hit; a mismatch returns plausible-looking garbage.
+
+[Back to top ⤴️](#-table-of-contents)
+
+---
+
+## M6. Masterclass: Production Blueprint, a Multi-Tenant Hybrid Retrieval Service
+
+This blueprint combines Stages 2-6 and M2-M5 in one service: a shared multi-tenant collection with tuned HNSW, quantized vectors with originals on disk, payload indexes for tenant isolation, hybrid dense plus lexical retrieval with fusion, a segmented write path, and alias-based model migrations. It comes in two forms: a runnable in-process version in the starter, and a Qdrant service class for a real deployment.
+
+### M6.1 Architecture
+
+```mermaid
+flowchart TD
+    Client["API clients"] --> API["Retrieval API: auth, tenant from token"]
+    API --> Repo["Repository: adds mandatory tenant filter"]
+    Repo --> Alias["Alias kb -> kb_v2"]
+    Alias --> Dense["Dense prefetch: HNSW over SQ8 codes, rescore originals"]
+    Alias --> Sparse["Sparse prefetch: BM25 / idf sparse vectors"]
+    Dense --> Fuse["RRF fusion"]
+    Sparse --> Fuse
+    Fuse --> Rerank["Optional cross-encoder rerank"]
+    Rerank --> API
+
+    Src["Source of truth: documents DB"] --> CDC["Outbox / CDC"]
+    CDC --> Queue["Queue: per-document ordering"]
+    Queue --> Workers["Embedding workers: dense + sparse"]
+    Workers --> Upsert["Batched idempotent upserts"]
+    Upsert --> Alias
+    Ops["Ops: recall canary, snapshots, alias migrations"] --> Alias
+```
+
+| Decision | Choice | Why | Section |
+| --- | --- | --- | --- |
+| Tenancy | Shared collection, `tenant_id` keyword index with `is_tenant`, mandatory filter | Density for the long tail | 5.7 |
+| Large tenants | Dedicated shard key or collection above a size threshold | Noisy-neighbour control | 5.9 |
+| Dense index | HNSW `m=16`, `ef_construct=128`, `hnsw_ef` per query | Recall target at low memory | 2.5 |
+| Memory | SQ8 codes in RAM, originals on disk, rescoring | 4x less RAM | 3.2, 3.8 |
+| Lexical side | Sparse vectors with `modifier: idf` | Exact identifiers | 5.10 |
+| Fusion | RRF; rerank top 30 when quality requires it | No score calibration | 5.11, M2 |
+| Writes | Idempotent ids `tenant:doc:chunk`, batched upserts | Safe retries | 6.6 |
+| Migrations | Versioned collections behind an alias | Reversible model changes | M5 |
+| Monitoring | Latency, counts, indexed ratio, recall canary | Quality as an SLO | 6.10 |
+
+### M6.2 The Runnable Blueprint in the Starter
+
+[`src/learn_vector_databases/blueprint.py`](src/learn_vector_databases/blueprint.py) wires the starter modules together: `SegmentedCollection` for dense vectors, a `BM25Index` per tenant, `rrf` for fusion and `AliasRegistry` for versions. The embedder is injected; tests use a deterministic hashing embedder so the suite runs without a model download.
+
+```python
+from src.learn_vector_databases.blueprint import KnowledgeService, hashing_embedder
+
+svc = KnowledgeService(hashing_embedder(64), dims=64)
+for i, text in enumerate([
+    "Reset a forgotten password from the sign-in page",
+    "Rotate API keys every 90 days and revoke unused ones",
+    "Error E1042 means the upload exceeded the 25 MB limit",
+    "Enable single sign-on with SAML for your workspace",
+]):
+    svc.ingest("acme", f"a{i}", text)
+svc.ingest("globex", "g0", "Error E1042 in Globex means a billing hold")
+
+for mode in ("dense", "lexical", "hybrid"):
+    print(f"{mode:>8}:", [h["doc_id"] for h in svc.search("acme", "what does error E1042 mean", k=3, mode=mode)])
+print("tenant isolation, globex sees only:", [h["doc_id"] for h in svc.search("globex", "E1042")])
+print("alias after re-embedding ->", svc.reembed(hashing_embedder(128), 128))   # builds kb_v2, flips the alias
+print("hybrid after migration:", [h["doc_id"] for h in svc.search("acme", "E1042 upload limit", k=2)])
+```
+
+```text
+   dense: ['a2', 'a1', 'a3']
+ lexical: ['a2']
+  hybrid: ['a2', 'a1', 'a3']
+tenant isolation, globex sees only: ['g0']
+alias after re-embedding -> kb_v2
+hybrid after migration: ['a2', 'a0']
+```
+
+| Method | Combines | Guarantee tested in [`tests/test_masterclasses.py`](tests/test_masterclasses.py) |
+| --- | --- | --- |
+| `ingest(tenant, doc_id, text)` | Embed, WAL-backed upsert, BM25 add; id is `tenant:doc_id` | Tenants cannot overwrite each other's documents |
+| `search(tenant, query, mode)` | Filtered dense search over all segments, BM25 for the tenant, RRF | The exact identifier wins; another tenant's data never appears; an empty tenant raises |
+| `delete(tenant, doc_id)` | Tombstone in the segment; lexical hits are dropped if the point is gone | Deleted documents disappear from both retrievers |
+| `reembed(new_embed, dims)` | Builds the next version from stored texts, flips the alias | Search works on the new version; deleted documents stay deleted |
+
+### M6.3 The Qdrant Service Class
+
+The production version of the same design uses `qdrant-client` 1.11 or newer (needed for `is_tenant`) (`pip install qdrant-client`) against Qdrant started as in Stage 1.3.
 
 ```python
 # vector_service.py: standalone example, needs qdrant-client and a running Qdrant
+import uuid
+
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
     Distance,
-    VectorParams,
+    FieldCondition,
+    Filter,
     HnswConfigDiff,
+    KeywordIndexParams,
+    MatchValue,
+    PayloadSchemaType,
+    PointStruct,
     ScalarQuantization,
     ScalarQuantizationConfig,
     ScalarType,
-    PayloadSchemaType,
-    PointStruct,
-    Filter,
-    FieldCondition,
-    MatchValue,
-    Range,
     SearchParams,
+    VectorParams,
 )
-import uuid
+
 
 class EnterpriseVectorStore:
-    def __init__(self, host: str = "localhost", port: int = 6333):
-        self.client = QdrantClient(host=host, port=port)
-        self.collection_name = "enterprise_knowledge_base"
+    def __init__(self, url: str = "http://localhost:6333", collection: str = "enterprise_knowledge_v1"):
+        self.client = QdrantClient(url=url)
+        self.collection_name = collection
 
-    def initialize_collection(self):
-        '''Create the collection with tuned HNSW, SQ8 codes in RAM and originals on disk.'''
+    def initialize_collection(self) -> None:
+        """Tuned HNSW, SQ8 codes in RAM, originals on disk, tenant-aware payload index."""
         if self.client.collection_exists(self.collection_name):
-            print(f"Collection {self.collection_name} already exists.")
             return
-
         self.client.create_collection(
             collection_name=self.collection_name,
-            # Vector configuration: 1536 dims, Cosine similarity, On-Disk storage
-            vectors_config=VectorParams(
-                size=1536,
-                distance=Distance.COSINE,
-                on_disk=True # Store uncompressed vectors on NVMe to slash RAM!
-            ),
-            # HNSW Graph Hyperparameters
-            hnsw_config=HnswConfigDiff(
-                m=16,                # 16 edges per node (balanced RAM vs recall)
-                ef_construct=128,    # High construction queue for optimal graph connectivity
-                full_scan_threshold=10000,
-                on_disk=False        # Keep HNSW graph edges in RAM for maximum search speed
-            ),
-            # Enable 8-bit Scalar Quantization (SQ8: 4x RAM reduction)
+            vectors_config=VectorParams(size=1536, distance=Distance.COSINE, on_disk=True),
+            hnsw_config=HnswConfigDiff(m=16, ef_construct=128, on_disk=False),
             quantization_config=ScalarQuantization(
-                scalar=ScalarQuantizationConfig(
-                    type=ScalarType.INT8,
-                    quantile=0.99,   # Exclude 1% extreme outliers for better quantization scaling
-                    always_ram=True  # Keep compressed quantized vectors in RAM for fast search
-                )
-            )
+                scalar=ScalarQuantizationConfig(type=ScalarType.INT8, quantile=0.99, always_ram=True)
+            ),
         )
-
-        # Keyword payload index for tenant isolation
         self.client.create_payload_index(
             collection_name=self.collection_name,
             field_name="tenant_id",
-            field_schema=PayloadSchemaType.KEYWORD
+            field_schema=KeywordIndexParams(type="keyword", is_tenant=True),
         )
-
-        # Create payload index for numerical range filtering
         self.client.create_payload_index(
             collection_name=self.collection_name,
             field_name="created_timestamp",
-            field_schema=PayloadSchemaType.INTEGER
+            field_schema=PayloadSchemaType.INTEGER,
         )
-        print("Collection and payload indexes initialized successfully.")
 
-    def batch_upsert_documents(self, tenant_id: str, documents: list[dict]):
-        '''Batches vector insertions with structured business metadata.'''
-        points = []
-        for doc in documents:
-            points.append(
-                PointStruct(
-                    id=str(uuid.uuid4()),
-                    vector=doc["embedding"], # 1536 float list
-                    payload={
-                        "tenant_id": tenant_id,
-                        "document_id": doc["document_id"],
-                        "content": doc["content"],
-                        "created_timestamp": doc["created_timestamp"],
-                        "is_active": True
-                    }
-                )
+    @staticmethod
+    def point_id(tenant_id: str, document_id: str, chunk: int) -> str:
+        """Deterministic id: retries and replays overwrite instead of duplicating."""
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, f"{tenant_id}:{document_id}:{chunk}"))
+
+    def batch_upsert_documents(self, tenant_id: str, documents: list[dict]) -> None:
+        points = [
+            PointStruct(
+                id=self.point_id(tenant_id, doc["document_id"], doc.get("chunk", 0)),
+                vector=doc["embedding"],
+                payload={
+                    "tenant_id": tenant_id,
+                    "document_id": doc["document_id"],
+                    "content": doc["content"],
+                    "created_timestamp": doc["created_timestamp"],
+                    "is_active": True,
+                },
             )
-
-        # Execute high-throughput batch insert
-        self.client.upsert(
-            collection_name=self.collection_name,
-            points=points,
-            wait=True # Wait for WAL durability
-        )
-        print(f"Upserted {len(points)} vectors for tenant {tenant_id}.")
+            for doc in documents
+        ]
+        self.client.upsert(collection_name=self.collection_name, points=points, wait=True)
 
     def search_tenant_documents(self, tenant_id: str, query_vector: list[float], top_k: int = 5):
-        '''Single-stage payload-filtered HNSW query.'''
-        results = self.client.query_points(
+        if not tenant_id:
+            raise ValueError("tenant_id is mandatory")
+        return self.client.query_points(
             collection_name=self.collection_name,
             query=query_vector,
             query_filter=Filter(
                 must=[
                     FieldCondition(key="tenant_id", match=MatchValue(value=tenant_id)),
-                    FieldCondition(key="is_active", match=MatchValue(value=True))
+                    FieldCondition(key="is_active", match=MatchValue(value=True)),
                 ]
             ),
             limit=top_k,
-            search_params=SearchParams(hnsw_ef=64),  # per-query ef_search
-        )
-        return results.points
+            search_params=SearchParams(hnsw_ef=64),
+        ).points
 ```
 
 | Line / API | Role | What happens at runtime |
@@ -2408,9 +3988,54 @@ class EnterpriseVectorStore:
 | `VectorParams(on_disk=True)` | Originals on disk | Full float32 vectors live in mmap'd files; only rescoring reads them. |
 | `HnswConfigDiff(m=16, ef_construct=128)` | Graph settings | Stage 2.5 defaults with a higher build beam for a better graph. |
 | `ScalarQuantization(..., always_ram=True)` | SQ8 codes in RAM | 4x smaller vectors for traversal (Stage 3.2). |
-| `create_payload_index("tenant_id", KEYWORD)` | Filter index | Lets the filter run inside graph traversal instead of after it (Stage 5.2). |
-| `upsert(..., wait=True)` | Durable write | Returns after the WAL write is applied, so a following read sees it. |
-| `query_points(..., query_filter=...)` | Filtered search | `must` conditions are ANDed; tenant isolation is a mandatory filter. |
+| `KeywordIndexParams(is_tenant=True)` | Tenant index | Filter runs inside traversal and storage is grouped by tenant (Stage 5.7). |
+| `uuid.uuid5(...)` | Idempotent ids | The same chunk always maps to the same point (Stage 6.6). |
+| `upsert(..., wait=True)` | Durable write | Returns after the change is applied, so a following read sees it. |
+| `query_points(..., query_filter=...)` | Filtered search | `must` conditions are ANDed; the tenant condition is never optional. |
+
+### M6.4 Collection Definition for the Hybrid Version
+
+The hybrid variant adds a sparse vector with server-side IDF and names the dense vector, so both can be prefetched and fused (Stage 5.10). The application always queries through the alias:
+
+```bash
+curl -s -X PUT http://localhost:6333/collections/kb_v1 -H 'Content-Type: application/json' -d '{
+  "vectors": {
+    "dense": { "size": 1536, "distance": "Cosine", "on_disk": true }
+  },
+  "sparse_vectors": { "bm25": { "modifier": "idf" } },
+  "hnsw_config": { "m": 16, "ef_construct": 128, "payload_m": 16 },
+  "quantization_config": { "scalar": { "type": "int8", "quantile": 0.99, "always_ram": true } }
+}'
+curl -s -X PUT http://localhost:6333/collections/kb_v1/index -H 'Content-Type: application/json' \
+  -d '{"field_name": "tenant_id", "field_schema": {"type": "keyword", "is_tenant": true}}'
+curl -s -X POST http://localhost:6333/collections/aliases -H 'Content-Type: application/json' \
+  -d '{"actions": [{"create_alias": {"collection_name": "kb_v1", "alias_name": "kb"}}]}'
+```
+
+Keeping `m: 16` alongside `payload_m: 16` (unlike the `m: 0` setup in 5.7) keeps a global graph for internal cross-tenant jobs such as deduplication, at the cost of building both.
+
+### M6.5 Trade-offs in the Blueprint
+
+| Alternative | Gains | Loses | Switch when |
+| --- | --- | --- | --- |
+| Collection per tenant | Hard isolation, trivial deletes | Density; per-collection overhead | Few tenants with strict isolation contracts |
+| pgvector instead of Qdrant | Joins and ACID with business data, one system | Horizontal scale, built-in hybrid fusion | Under tens of millions of vectors on an existing Postgres |
+| No quantization | Simpler, no rescoring | 4x RAM | Small corpora |
+| Binary quantization | 32x smaller codes | Needs a suitable model and heavy oversampling | Very large corpora of high-dimensional embeddings |
+| Always rerank | Best top-5 quality | Latency and GPU cost | Answer quality dominates (RAG for support, legal) |
+| Managed service | No operations | Control over versions and tuning, cost at scale | Small team, unpredictable load |
+
+### M6.6 Production Checklist
+
+- Tenant id comes from the authenticated token, never from the request body, and every query path adds the filter.
+- Point ids are deterministic; ingestion is idempotent and ordered per document.
+- Collection names carry the model and version; clients only use aliases.
+- SQ8 with rescoring is measured against float32 on judged queries before launch.
+- Payload indexes exist for every filter field, including `tenant_id` with `is_tenant`.
+- Bulk loads disable indexing and re-enable it afterwards; the collection is `green` before traffic.
+- Recall canary, point-count drift and indexed ratio are on the dashboard with alerts.
+- Snapshots are taken on a schedule and restored into staging regularly.
+- A runbook covers: rebuild a collection, flip and roll back an alias, move a large tenant to its own shard.
 
 [Back to top ⤴️](#-table-of-contents)
 
@@ -2658,9 +4283,9 @@ The fix is usually `on_disk: true` for originals with `always_ram: true` for qua
 | Recall/latency benchmark harness | [2.1](#21-exact-knn-vs-approximate-nearest-neighbor--recallk), [M1](#m1-masterclass-benchmarking-vector-search) | Ground truth, sweeps, Pareto curves | Run the same harness against pgvector and Qdrant on one dataset and plot both. |
 | Memory-budget planner | [3.1](#31-sizing-memory-vectors-graph-and-overhead), [3.9](#39-quantization-trade-off-matrix) | Sizing formulas, compression ratios | Read real memory from Qdrant's telemetry and compare it with the estimate. |
 | Image similarity with CLIP | [1.2](#12-embeddings-where-vectors-come-from), [3.7](#37-binary-quantization-bq-one-bit-per-dimension) | Multimodal embeddings, cosine, BQ with rescoring | Text-to-image queries in the same collection. |
-| Multi-tenant document search | [5.3](#53-multi-tenancy-isolation-patterns-namespaces-vs-collections-vs-partition-keys), [M2](#m2-masterclass-production-blueprint-a-multi-tenant-qdrant-service) | Payload indexes, mandatory tenant filters | A test that fails if any query is sent without a tenant filter. |
-| Hybrid search for technical docs | [1.8](#18-dense-sparse--hybrid-representations), [5.4](#54-hybrid-search-fusing-vector-proximity-with-inverted-text-indexes), [5.8](#58-custom-hybrid-ranker-reciprocal-rank-fusion-rrf--cross-encoder) | Sparse plus dense vectors, RRF | Add a cross-encoder re-ranker and measure the gain. |
-| Zero-downtime model migration | [6.4](#64-snapshot-backups-recovery--zero-downtime-index-rebuilding) | Shadow collection, backfill, alias swap | Dual-write during backfill and compare result overlap before switching. |
+| Multi-tenant document search | [5.7](#57-multi-tenancy-isolation-patterns-namespaces-vs-collections-vs-partition-keys), [M6](#m6-masterclass-production-blueprint-a-multi-tenant-hybrid-retrieval-service) | Payload indexes, mandatory tenant filters | A test that fails if any query is sent without a tenant filter. |
+| Hybrid search for technical docs | [1.8](#18-dense-sparse--hybrid-representations), [5.10](#510-hybrid-search-fusing-vector-proximity-with-inverted-text-indexes), [M2](#m2-masterclass-hybrid-retrieval-and-reranking-pipelines) | Sparse plus dense vectors, RRF | Add a cross-encoder re-ranker and measure the gain. |
+| Zero-downtime model migration | [6.9](#69-snapshot-backups-recovery--zero-downtime-index-rebuilding), [M5](#m5-masterclass-zero-downtime-embedding-model-migration) | Shadow collection, backfill, alias swap | Dual-write during backfill and compare result overlap before switching. |
 
 ## 📝 Cheat Sheets
 
